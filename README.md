@@ -74,7 +74,8 @@ Hosts appear together in a responsive grid instead of requiring selection. Color
 
 CPU and GPU model labels stay visible in compact cards. A short CPU card keeps
 the reported model and utilization on the same line, truncating the name before
-the percentage and meter; taller cards show separate model rows.
+the percentage and meter; long GPU labels also truncate before their busy
+percentage and meter. Taller cards show separate model rows.
 
 `meshtop watch --hosts-file hosts.toml --once` fetches one sample per system, prints JSON, and exits nonzero if any configured host fails. Use `--once` for scripts and non-interactive terminals. CPU and process percentages need a sampling interval; the agent warms up before its first reply. Network rates require two successful polls, so they are zero in a one-shot sample.
 

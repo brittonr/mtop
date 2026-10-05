@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     io,
     time::{Duration, Instant},
@@ -467,7 +468,12 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
         }
     }
     if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
-        lines.extend(gpu_lines(gpu, true, !headings));
+        lines.extend(gpu_lines(
+            gpu,
+            true,
+            !headings,
+            (!headings).then_some(area.width),
+        ));
     } else {
         lines.push(gpu_unavailable(snapshot));
     }
@@ -565,13 +571,10 @@ fn cpu_line(
         let model = snapshot.cpu_model.as_deref().unwrap_or("model unavailable");
         let available =
             usize::from(area_width).saturating_sub("CPU ".len() + percentage.len() + width + 1);
-        let short = clipped(model, available);
-        let label = if short.len() < model.len() && available > 0 {
-            format!("CPU {}… ", clipped(model, available - 1))
-        } else {
-            format!("CPU {short} ")
-        };
-        Span::styled(label, Style::default().fg(MUTED))
+        Span::styled(
+            format!("CPU {} ", clipped_model(model, available)),
+            Style::default().fg(MUTED),
+        )
     } else {
         Span::styled("CPU ", Style::default().fg(MUTED))
     };
@@ -635,15 +638,21 @@ fn clipped(value: &str, chars: usize) -> &str {
         .map_or(value, |(end, _)| &value[..end])
 }
 
+fn clipped_model(model: &str, available: usize) -> Cow<'_, str> {
+    let short = clipped(model, available);
+    if short.len() < model.len() && available > 0 {
+        Cow::Owned(format!("{}…", clipped(model, available - 1)))
+    } else {
+        Cow::Borrowed(short)
+    }
+}
+
 fn hardware_heading(prefix: &str, model: &str, width: u16, color: Color) -> Line<'static> {
     let available = usize::from(width).saturating_sub(prefix.len());
-    let short = clipped(model, available);
-    let label = if short.len() < model.len() && available > 0 {
-        format!("{prefix}{}…", clipped(model, available - 1))
-    } else {
-        format!("{prefix}{short}")
-    };
-    Line::styled(label, Style::default().fg(color))
+    Line::styled(
+        format!("{prefix}{}", clipped_model(model, available)),
+        Style::default().fg(color),
+    )
 }
 
 fn disk_line(disk: &DiskUsage, compact: bool) -> Line<'static> {
@@ -717,21 +726,36 @@ fn gpu_unavailable(snapshot: &Snapshot) -> Line<'static> {
     )
 }
 
-fn gpu_lines<'a>(gpu: &'a GpuUsage, compact: bool, show_label: bool) -> [Line<'a>; 2] {
+fn gpu_lines<'a>(
+    gpu: &'a GpuUsage,
+    compact: bool,
+    show_label: bool,
+    compact_width: Option<u16>,
+) -> [Line<'a>; 2] {
+    let percent_label = gpu
+        .utilization_percent
+        .map(|percent| format!("{percent:.0}% "));
+    let busy_width = percent_label.as_ref().map_or(" busy n/a".len(), |label| {
+        label.len() + if compact { 4 } else { 8 }
+    });
+    let model = match (show_label, compact_width) {
+        (true, Some(area_width)) => clipped_model(
+            &gpu.label,
+            usize::from(area_width).saturating_sub(1 + busy_width),
+        ),
+        (true, None) => Cow::Borrowed(gpu.label.as_str()),
+        (false, _) => Cow::Borrowed("GPU"),
+    };
     let mut activity = vec![
         Span::styled(
-            if show_label {
-                gpu.label.as_str()
-            } else {
-                "GPU"
-            },
+            model,
             Style::default().fg(PURPLE).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
     ];
-    if let Some(percent) = gpu.utilization_percent {
+    if let (Some(percent), Some(label)) = (gpu.utilization_percent, percent_label) {
         activity.push(Span::styled(
-            format!("{percent:.0}% "),
+            label,
             Style::default().fg(cpu_color(f64::from(percent))),
         ));
         let [filled, empty] = meter(f64::from(percent), if compact { 4 } else { 8 }, PURPLE);
@@ -827,7 +851,7 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
         sections[2],
     );
     let graphics = if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
-        let [activity, vram] = gpu_lines(gpu, false, false);
+        let [activity, vram] = gpu_lines(gpu, false, false, None);
         vec![
             Line::styled(gpu.label.as_str(), Style::default().fg(PURPLE)),
             activity,
@@ -1106,12 +1130,18 @@ mod tests {
     }
 
     #[test]
-    fn short_cards_keep_cpu_model_and_utilization_visible() {
+    fn short_cards_keep_hardware_models_and_utilization_visible() {
         let now = Instant::now();
         let mut state = Dashboard::new(vec!["aspen3".into(), "britton-desktop".into()]);
         for index in 0..2 {
             let mut sample = snapshot();
-            if index == 1 {
+            if index == 0 {
+                let gpu = sample.gpus.as_mut().unwrap().first_mut().unwrap();
+                gpu.label =
+                    "AMD Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics]"
+                        .into();
+                gpu.utilization_percent = Some(0.0);
+            } else {
                 sample.cpu_model = Some("AMD Ryzen AI 9 HX 370 w/ Radeon 890M".into());
                 sample.cpu_percent = 84.0;
             }
@@ -1133,6 +1163,12 @@ mod tests {
             view.lines()
                 .any(|line| line.contains("AMD Ryzen AI 9 HX 370 w/ Radeon 890M")
                     && line.contains("84.0%")),
+            "{view}"
+        );
+        assert!(
+            view.lines().any(|line| line.contains("AMD Strix Halo")
+                && line.contains("0% ")
+                && line.contains("░░░░")),
             "{view}"
         );
         assert!(view.contains("AMD Granite Ridge"), "{view}");
