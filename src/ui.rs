@@ -15,18 +15,31 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, Paragraph, Sparkline, Wrap},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap},
 };
 use tokio::sync::mpsc::{self, Receiver};
 
-use crate::model::Snapshot;
+use crate::model::{DiskUsage, GpuUsage, ProcessUsage, Snapshot};
 
 const STALE_AFTER: Duration = Duration::from_secs(10);
 const HISTORY_LEN: usize = 48;
 const TOP_PROCESSES: usize = 8;
 const MIN_CARD_WIDTH: u16 = 38;
 const MIN_CARD_HEIGHT: u16 = 14;
+const CARD_GAP: u16 = 1;
+const BACKGROUND: Color = Color::Rgb(13, 18, 29);
+const PANEL: Color = Color::Rgb(24, 32, 47);
+const BORDER: Color = Color::Rgb(68, 84, 109);
+const TEXT: Color = Color::Rgb(229, 237, 249);
+const MUTED: Color = Color::Rgb(148, 164, 190);
+const CYAN: Color = Color::Rgb(102, 218, 242);
+const PURPLE: Color = Color::Rgb(196, 155, 246);
+const GREEN: Color = Color::Rgb(132, 225, 163);
+const YELLOW: Color = Color::Rgb(249, 199, 111);
+const RED: Color = Color::Rgb(255, 114, 130);
+const FILLED: &str = "████████████████████████";
+const EMPTY: &str = "░░░░░░░░░░░░░░░░░░░░░░░░";
 
 pub struct Update {
     pub host_index: usize,
@@ -230,6 +243,10 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
         frame.render_widget(Paragraph::new("meshtop  q: quit"), area);
         return;
     }
+    frame.render_widget(
+        Block::default().style(Style::default().bg(BACKGROUND)),
+        area,
+    );
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -244,47 +261,66 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
         .min(total_rows.saturating_sub(visible_rows));
     let start = first_row * columns;
     let end = ((first_row + visible_rows) * columns).min(state.hosts.len());
-    let title = if total_rows > visible_rows {
-        format!(
-            "meshtop  •  {} hosts  •  showing {}–{}",
-            state.hosts.len(),
-            start + 1,
-            end
-        )
+    let online = state
+        .hosts
+        .iter()
+        .filter(|host| host.status(now) == Status::Online)
+        .count();
+    let page = if total_rows > visible_rows {
+        format!("   {}–{} / {}", start + 1, end, state.hosts.len())
     } else {
-        format!("meshtop  •  {} hosts", state.hosts.len())
+        String::new()
     };
     frame.render_widget(
-        Paragraph::new(title).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " ◢ MESHTOP ",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  SYSTEM MONITOR  ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("● {online}/{} live", state.hosts.len()),
+                Style::default().fg(if online == state.hosts.len() {
+                    GREEN
+                } else {
+                    YELLOW
+                }),
+            ),
+            Span::styled(page, Style::default().fg(MUTED)),
+        ])),
         rows[0],
     );
     frame.render_widget(
-        Paragraph::new("q/Esc: quit   ↑/↓ or j/k: scroll   Tab/PgDn: next page   PgUp: previous")
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" q", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled(" quit   ", Style::default().fg(MUTED)),
+            Span::styled("j/k", Style::default().fg(CYAN)),
+            Span::styled(" rows   ", Style::default().fg(MUTED)),
+            Span::styled("Tab/PgDn", Style::default().fg(CYAN)),
+            Span::styled(" next   ", Style::default().fg(MUTED)),
+            Span::styled("PgUp", Style::default().fg(CYAN)),
+            Span::styled(" previous", Style::default().fg(MUTED)),
+        ])),
         rows[2],
     );
     if state.hosts.is_empty() {
         frame.render_widget(Paragraph::new("No hosts configured"), body);
         return;
     }
-    let card_width = body.width / columns as u16;
-    let card_height = body.height / visible_rows as u16;
+    let card_width = (body.width - (columns as u16 - 1) * CARD_GAP) / columns as u16;
+    let card_height = (body.height - (visible_rows as u16 - 1) * CARD_GAP) / visible_rows as u16;
     for (index, host) in state.hosts[start..end].iter().enumerate() {
         let row = index / columns;
         let column = index % columns;
-        let x = body.x + column as u16 * card_width;
-        let y = body.y + row as u16 * card_height;
+        let x = body.x + column as u16 * card_width + column as u16 * CARD_GAP;
+        let y = body.y + row as u16 * card_height + row as u16 * CARD_GAP;
         let width = if column + 1 == columns {
-            body.width - column as u16 * card_width
+            body.width - column as u16 * card_width - column as u16 * CARD_GAP
         } else {
             card_width
         };
         let height = if row + 1 == visible_rows {
-            body.height - row as u16 * card_height
+            body.height - row as u16 * card_height - row as u16 * CARD_GAP
         } else {
             card_height
         };
@@ -293,28 +329,51 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
 }
 
 fn grid_size(area: Rect, host_count: usize) -> (usize, usize) {
-    let columns = usize::from((area.width / MIN_CARD_WIDTH).max(1)).min(host_count.max(1));
-    let visible_rows = usize::from((area.height / MIN_CARD_HEIGHT).max(1))
-        .min(host_count.div_ceil(columns).max(1));
+    let columns = ((usize::from(area.width) + usize::from(CARD_GAP))
+        / usize::from(MIN_CARD_WIDTH + CARD_GAP))
+    .max(1)
+    .min(host_count.max(1));
+    let visible_rows = ((usize::from(area.height) + usize::from(CARD_GAP))
+        / usize::from(MIN_CARD_HEIGHT + CARD_GAP))
+    .max(1)
+    .min(host_count.div_ceil(columns).max(1));
     (columns, visible_rows)
 }
 
 fn status_label(status: Status) -> (&'static str, Color) {
     match status {
-        Status::Waiting => ("WAIT", Color::DarkGray),
-        Status::Online => ("ON", Color::Green),
-        Status::Stale => ("STALE", Color::Yellow),
-        Status::Offline => ("OFF", Color::Red),
+        Status::Waiting => ("WAIT", MUTED),
+        Status::Online => ("ON", GREEN),
+        Status::Stale => ("STALE", YELLOW),
+        Status::Offline => ("OFF", RED),
     }
 }
 
 fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: &Host, now: Instant) {
-    let (status, color) = status_label(host.status(now));
-    let title = format!("{}  [{status}]  {}", host.label, host.age(now));
+    let status_kind = host.status(now);
+    let (status, color) = status_label(status_kind);
+    let title = Line::from(vec![
+        Span::styled(
+            format!(" {} ", host.label),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {status} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {} ", host.age(now)), Style::default().fg(MUTED)),
+    ]);
     let block = Block::default()
         .title(title)
-        .title_style(Style::default().fg(color))
-        .borders(Borders::ALL);
+        .title_style(Style::default().fg(TEXT))
+        .border_type(BorderType::Rounded)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if status_kind == Status::Online {
+            BORDER
+        } else {
+            color
+        }))
+        .style(Style::default().bg(PANEL).fg(TEXT));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -323,12 +382,13 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: &Host, now: Instant) {
     let Some(snapshot) = &host.snapshot else {
         frame.render_widget(
             Paragraph::new(host.error.as_deref().unwrap_or("Waiting for first sample"))
+                .style(Style::default().fg(if host.error.is_some() { RED } else { MUTED }))
                 .wrap(Wrap { trim: true }),
             inner,
         );
         return;
     };
-    if inner.width < 50 || inner.height < if host.error.is_some() { 19 } else { 17 } {
+    if inner.width < 50 || inner.height < if host.error.is_some() { 22 } else { 20 } {
         draw_compact(frame, inner, host, snapshot);
     } else {
         draw_full(frame, inner, host, snapshot);
@@ -336,62 +396,91 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: &Host, now: Instant) {
 }
 
 fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot) {
-    let mut lines = Vec::with_capacity(11);
+    let gpu_rows = if snapshot.gpus.as_ref().is_some_and(|gpus| !gpus.is_empty()) {
+        2
+    } else {
+        1
+    };
+    let headings = area.height >= 17 + gpu_rows + u16::from(host.error.is_some());
+    let mut lines = Vec::with_capacity(20);
     if let Some(error) = &host.error {
         lines.push(Line::styled(
-            format!("Error: {error}"),
-            Style::default().fg(Color::Red),
+            format!("Last poll failed: {error}"),
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
         ));
     }
-    lines.push(Line::raw(format!(
-        "CPU {:.1}%  load {:.2} {:.2} {:.2}",
-        snapshot.cpu_percent,
-        snapshot.load_average[0],
-        snapshot.load_average[1],
-        snapshot.load_average[2]
-    )));
-    lines.push(Line::raw(core_line(snapshot, area.width)));
-    lines.push(Line::raw(format!(
-        "RAM {} / {}",
-        bytes(snapshot.memory_used),
-        bytes(snapshot.memory_total)
-    )));
-    lines.push(Line::raw(format!(
-        "Swap {} / {}",
-        bytes(snapshot.swap_used),
-        bytes(snapshot.swap_total)
-    )));
-    lines.push(Line::raw(format!(
-        "↓ {}/s  ↑ {}/s",
-        bytes(snapshot.rx_bytes_per_second),
-        bytes(snapshot.tx_bytes_per_second)
-    )));
-    lines.push(Line::raw(format!(
-        "Uptime {}",
-        uptime(snapshot.uptime_seconds)
-    )));
+    if headings {
+        lines.push(Line::styled(" ── CPU / LOAD", Style::default().fg(CYAN)));
+    }
+    lines.push(cpu_line(snapshot, 8, false));
+    lines.push(Line::styled(
+        core_line(snapshot, area.width),
+        Style::default().fg(MUTED),
+    ));
+    if area.height >= 14 {
+        lines.push(Line::from(vec![
+            Span::styled("LOAD ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!(
+                    "{:.2}  {:.2}  {:.2}",
+                    snapshot.load_average[0], snapshot.load_average[1], snapshot.load_average[2]
+                ),
+                Style::default().fg(TEXT),
+            ),
+        ]));
+    }
+    if headings {
+        lines.push(Line::styled(" ── MEMORY", Style::default().fg(PURPLE)));
+    }
+    lines.push(usage_line(
+        "RAM",
+        snapshot.memory_used,
+        snapshot.memory_total,
+        6,
+    ));
+    lines.push(usage_line(
+        "SWAP",
+        snapshot.swap_used,
+        snapshot.swap_total,
+        6,
+    ));
+    if headings {
+        lines.push(Line::styled(" ── GRAPHICS", Style::default().fg(PURPLE)));
+    }
+    if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
+        lines.extend(gpu_lines(gpu, true));
+    } else {
+        lines.push(gpu_unavailable(snapshot));
+    }
+    if headings {
+        lines.push(Line::styled(" ── NETWORK", Style::default().fg(CYAN)));
+    }
+    lines.push(network_line(snapshot));
+    lines.push(Line::styled(
+        format!("UP   {}", uptime(snapshot.uptime_seconds)),
+        Style::default().fg(MUTED),
+    ));
+    if headings && !snapshot.disks.is_empty() {
+        lines.push(Line::styled(" ── FILESYSTEMS", Style::default().fg(PURPLE)));
+    }
     for disk in snapshot.disks.iter().take(2) {
-        lines.push(Line::raw(format!(
-            "{}  {} / {}",
-            disk.mount,
-            bytes(disk.used),
-            bytes(disk.total)
-        )));
+        lines.push(disk_line(disk, true));
+    }
+    if headings && !snapshot.processes.is_empty() {
+        lines.push(Line::styled(" ── PROCESSES", Style::default().fg(CYAN)));
     }
     for process in host
         .top_processes
         .iter()
         .flatten()
-        .take(2)
+        .take(if area.height < 14 + u16::from(host.error.is_some()) {
+            1
+        } else {
+            2
+        })
         .map(|index| &snapshot.processes[*index])
     {
-        lines.push(Line::raw(format!(
-            "{} {}  {:.1}%  {}",
-            process.pid,
-            process.name,
-            process.cpu_percent,
-            bytes(process.memory_bytes)
-        )));
+        lines.push(process_line(process, true));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -408,12 +497,231 @@ fn core_line(snapshot: &Snapshot, width: u16) -> String {
     }
     cores
 }
+fn cpu_color(percent: f64) -> Color {
+    if percent >= 90.0 {
+        RED
+    } else if percent >= 70.0 {
+        YELLOW
+    } else {
+        CYAN
+    }
+}
+
+fn usage_color(percent: f64) -> Color {
+    if percent >= 90.0 {
+        RED
+    } else if percent >= 75.0 {
+        YELLOW
+    } else {
+        GREEN
+    }
+}
+
+fn meter(percent: f64, width: usize, color: Color) -> [Span<'static>; 2] {
+    let bounded = if percent.is_finite() {
+        percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let filled = ((bounded * width as f64 / 100.0).round() as usize).min(width);
+    [
+        Span::styled(&FILLED[..filled * 3], Style::default().fg(color)),
+        Span::styled(&EMPTY[..(width - filled) * 3], Style::default().fg(BORDER)),
+    ]
+}
+
+fn cpu_line(snapshot: &Snapshot, width: usize, with_load: bool) -> Line<'static> {
+    let [filled, empty] = meter(
+        f64::from(snapshot.cpu_percent),
+        width,
+        cpu_color(f64::from(snapshot.cpu_percent)),
+    );
+    let mut spans = vec![
+        Span::styled("CPU ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{:>5.1}% ", snapshot.cpu_percent),
+            Style::default()
+                .fg(cpu_color(f64::from(snapshot.cpu_percent)))
+                .add_modifier(Modifier::BOLD),
+        ),
+        filled,
+        empty,
+    ];
+    if with_load {
+        spans.push(Span::styled(
+            format!(
+                "   LOAD {:.1} / {:.1} / {:.1}",
+                snapshot.load_average[0], snapshot.load_average[1], snapshot.load_average[2]
+            ),
+            Style::default().fg(MUTED),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn usage_line(label: &'static str, used: u64, total: u64, width: usize) -> Line<'static> {
+    let percent = ratio(used, total);
+    let [filled, empty] = meter(percent, width, usage_color(percent));
+    let values = if width <= 6 {
+        format!(" {} / {}", bytes(used), bytes(total))
+    } else {
+        format!(" {} / {}  {:.0}%", bytes(used), bytes(total), percent)
+    };
+    Line::from(vec![
+        Span::styled(format!("{label:<5}"), Style::default().fg(MUTED)),
+        filled,
+        empty,
+        Span::styled(values, Style::default().fg(TEXT)),
+    ])
+}
+
+fn network_line(snapshot: &Snapshot) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("↓ {}/s", bytes(snapshot.rx_bytes_per_second)),
+            Style::default().fg(CYAN),
+        ),
+        Span::styled("    ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("↑ {}/s", bytes(snapshot.tx_bytes_per_second)),
+            Style::default().fg(PURPLE),
+        ),
+    ])
+}
+
+fn clipped(value: &str, chars: usize) -> &str {
+    value
+        .char_indices()
+        .nth(chars)
+        .map_or(value, |(end, _)| &value[..end])
+}
+
+fn disk_line(disk: &DiskUsage, compact: bool) -> Line<'static> {
+    let percent = ratio(disk.used, disk.total);
+    let mount = if compact {
+        let short = clipped(&disk.mount, 7);
+        format!(
+            "{}{} ",
+            short,
+            if short.len() < disk.mount.len() {
+                "…"
+            } else {
+                ""
+            }
+        )
+    } else {
+        format!("{:<9} ", clipped(&disk.mount, 9))
+    };
+    let mut spans = vec![Span::styled(mount, Style::default().fg(TEXT))];
+    if !compact {
+        let [filled, empty] = meter(percent, 6, usage_color(percent));
+        spans.push(filled);
+        spans.push(empty);
+    }
+    let values = if compact {
+        format!(
+            "{:>3.0}%  {}/{}",
+            percent,
+            bytes(disk.used),
+            bytes(disk.total)
+        )
+    } else {
+        format!(
+            " {:>3.0}%  {} / {}",
+            percent,
+            bytes(disk.used),
+            bytes(disk.total)
+        )
+    };
+    spans.push(Span::styled(
+        values,
+        Style::default().fg(usage_color(percent)),
+    ));
+    Line::from(spans)
+}
+
+fn process_line(process: &ProcessUsage, compact: bool) -> Line<'static> {
+    let name_width = if compact { 10 } else { 18 };
+    Line::from(vec![
+        Span::styled(format!("{:>6} ", process.pid), Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{:<name_width$} ", clipped(&process.name, name_width)),
+            Style::default().fg(TEXT),
+        ),
+        Span::styled(
+            format!("{:>5.1}% ", process.cpu_percent),
+            Style::default().fg(cpu_color(f64::from(process.cpu_percent))),
+        ),
+        Span::styled(bytes(process.memory_bytes), Style::default().fg(PURPLE)),
+    ])
+}
+
+fn gpu_unavailable(snapshot: &Snapshot) -> Line<'static> {
+    Line::styled(
+        if snapshot.gpus.is_some() {
+            "GPU counters unavailable"
+        } else {
+            "GPU telemetry not reported"
+        },
+        Style::default().fg(MUTED),
+    )
+}
+
+fn gpu_lines(gpu: &GpuUsage, compact: bool) -> [Line<'static>; 2] {
+    let mut activity = vec![Span::styled(
+        format!("{} ", gpu.label),
+        Style::default().fg(PURPLE).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(percent) = gpu.utilization_percent {
+        activity.push(Span::styled(
+            format!("{percent:.0}% "),
+            Style::default().fg(cpu_color(f64::from(percent))),
+        ));
+        let [filled, empty] = meter(f64::from(percent), if compact { 4 } else { 8 }, PURPLE);
+        activity.push(filled);
+        activity.push(empty);
+    } else {
+        activity.push(Span::styled(" busy n/a", Style::default().fg(MUTED)));
+    }
+    if let Some(temp) = gpu.temperature_celsius {
+        activity.push(Span::styled(
+            format!("  {temp:.0}°C"),
+            Style::default().fg(YELLOW),
+        ));
+    }
+    if let Some(clock) = gpu.clock_mhz {
+        activity.push(Span::styled(
+            format!("  {clock}MHz"),
+            Style::default().fg(MUTED),
+        ));
+    }
+    let vram = if let (Some(used), Some(total)) = (gpu.memory_used, gpu.memory_total) {
+        usage_line("VRAM", used, total, if compact { 6 } else { 10 })
+    } else {
+        Line::styled("VRAM unavailable", Style::default().fg(MUTED))
+    };
+    [Line::from(activity), vram]
+}
+
+fn section(title: &'static str) -> Block<'static> {
+    Block::default()
+        .title(title)
+        .title_style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD))
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(BORDER))
+}
 
 fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot) {
+    let gpu_height = if snapshot.gpus.as_ref().is_some_and(|gpus| !gpus.is_empty()) {
+        3
+    } else {
+        2
+    };
     let sections = Layout::vertical([
         Constraint::Length(if host.error.is_some() { 2 } else { 0 }),
         Constraint::Length(5),
         Constraint::Length(3),
+        Constraint::Length(gpu_height),
         Constraint::Length(3),
         Constraint::Length(4),
         Constraint::Min(1),
@@ -421,106 +729,80 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
     .split(area);
     if let Some(error) = &host.error {
         frame.render_widget(
-            Paragraph::new(format!("Last poll failed: {error}"))
-                .style(Style::default().fg(Color::Red))
+            Paragraph::new(format!("LAST POLL FAILED  {error}"))
+                .style(Style::default().fg(RED))
                 .wrap(Wrap { trim: true }),
             sections[0],
         );
     }
     let cpu = Layout::vertical([Constraint::Length(2), Constraint::Length(3)]).split(sections[1]);
-    let cores = core_line(snapshot, cpu[0].width);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::raw(format!(
-                "CPU {:.1}%   Load {:.2} / {:.2} / {:.2}",
-                snapshot.cpu_percent,
-                snapshot.load_average[0],
-                snapshot.load_average[1],
-                snapshot.load_average[2]
-            )),
-            Line::raw(cores),
+            cpu_line(snapshot, 10, true),
+            Line::styled(
+                core_line(snapshot, cpu[0].width),
+                Style::default().fg(MUTED),
+            ),
         ]),
         cpu[0],
     );
     frame.render_widget(
         Sparkline::default()
-            .block(Block::default().title("CPU history"))
+            .block(section(" CPU HISTORY "))
             .data(&host.history)
             .max(100)
-            .style(Style::default().fg(Color::Cyan)),
+            .style(Style::default().fg(CYAN)),
         cpu[1],
     );
     frame.render_widget(
         Paragraph::new(vec![
-            Line::raw(format!(
-                "Memory {} / {}  ({:.0}%)",
-                bytes(snapshot.memory_used),
-                bytes(snapshot.memory_total),
-                ratio(snapshot.memory_used, snapshot.memory_total)
-            )),
-            Line::raw(format!(
-                "Swap   {} / {}  ({:.0}%)",
-                bytes(snapshot.swap_used),
-                bytes(snapshot.swap_total),
-                ratio(snapshot.swap_used, snapshot.swap_total)
-            )),
+            usage_line("RAM", snapshot.memory_used, snapshot.memory_total, 10),
+            usage_line("SWAP", snapshot.swap_used, snapshot.swap_total, 10),
         ])
-        .block(Block::default().title("Memory").borders(Borders::TOP)),
+        .block(section(" MEMORY / SWAP ")),
         sections[2],
+    );
+    let graphics = if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
+        let [activity, vram] = gpu_lines(gpu, false);
+        vec![activity, vram]
+    } else {
+        vec![gpu_unavailable(snapshot)]
+    };
+    frame.render_widget(
+        Paragraph::new(graphics).block(section(" GRAPHICS ")),
+        sections[3],
     );
     frame.render_widget(
         Paragraph::new(vec![
-            Line::raw(format!(
-                "RX ↓ {}/s    TX ↑ {}/s",
-                bytes(snapshot.rx_bytes_per_second),
-                bytes(snapshot.tx_bytes_per_second)
-            )),
-            Line::raw(format!("Uptime {}", uptime(snapshot.uptime_seconds))),
+            network_line(snapshot),
+            Line::styled(
+                format!("UPTIME  {}", uptime(snapshot.uptime_seconds)),
+                Style::default().fg(MUTED),
+            ),
         ])
-        .block(Block::default().title("Network").borders(Borders::TOP)),
-        sections[3],
+        .block(section(" NETWORK ")),
+        sections[4],
     );
     let disks: Vec<_> = snapshot
         .disks
         .iter()
-        .take(sections[4].height.saturating_sub(1) as usize)
-        .map(|disk| {
-            Line::raw(format!(
-                "{}  {} / {}  ({:.0}%)",
-                disk.mount,
-                bytes(disk.used),
-                bytes(disk.total),
-                ratio(disk.used, disk.total)
-            ))
-        })
+        .take(sections[5].height.saturating_sub(1) as usize)
+        .map(|disk| disk_line(disk, false))
         .collect();
     frame.render_widget(
-        Paragraph::new(disks).block(Block::default().title("Disks").borders(Borders::TOP)),
-        sections[4],
+        Paragraph::new(disks).block(section(" FILESYSTEMS ")),
+        sections[5],
     );
     let processes: Vec<_> = host
         .top_processes
         .iter()
         .flatten()
-        .take(sections[5].height.saturating_sub(1) as usize)
-        .map(|index| &snapshot.processes[*index])
-        .map(|process| {
-            Line::raw(format!(
-                "{:>6}  {:<25} CPU {:>5.1}%  MEM {}",
-                process.pid,
-                process.name,
-                process.cpu_percent,
-                bytes(process.memory_bytes)
-            ))
-        })
+        .take(sections[6].height.saturating_sub(1) as usize)
+        .map(|index| process_line(&snapshot.processes[*index], false))
         .collect();
     frame.render_widget(
-        Paragraph::new(processes).block(
-            Block::default()
-                .title("Top processes (PID / name / CPU / memory)")
-                .borders(Borders::TOP),
-        ),
-        sections[5],
+        Paragraph::new(processes).block(section(" PROCESSES    PID / NAME / CPU / RAM ")),
+        sections[6],
     );
 }
 
@@ -580,7 +862,7 @@ fn uptime(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DiskUsage, ProcessUsage};
+    use crate::model::{DiskUsage, GpuUsage, ProcessUsage};
     use ratatui::backend::TestBackend;
 
     fn screen(state: &Dashboard, now: Instant, width: u16, height: u16) -> String {
@@ -610,6 +892,14 @@ mod tests {
             rx_bytes_per_second: 3,
             tx_bytes_per_second: 4,
             disks: Vec::new(),
+            gpus: Some(vec![GpuUsage {
+                label: "AMD card0".into(),
+                utilization_percent: Some(50.0),
+                memory_used: Some(1),
+                memory_total: Some(2),
+                temperature_celsius: Some(65.0),
+                clock_mhz: Some(2200),
+            }]),
             processes: Vec::new(),
         }
     }
@@ -661,10 +951,19 @@ mod tests {
         let mut state = Dashboard::new(vec!["aspen3".into(), "britton-desktop".into()]);
         let mut desktop = snapshot();
         desktop.cpu_percent = 84.0;
+        if let Some(gpu) = desktop.gpus.as_mut().and_then(|gpus| gpus.first_mut()) {
+            gpu.label = "AMD card1".into();
+            gpu.utilization_percent = Some(87.0);
+        }
         desktop.disks.push(DiskUsage {
             mount: "/home".into(),
             used: 1024,
             total: 2048,
+        });
+        desktop.disks.push(DiskUsage {
+            mount: "/very-long-mount-path".into(),
+            used: 536_870_912,
+            total: 1_073_741_824,
         });
         desktop.processes.push(ProcessUsage {
             pid: 1234,
@@ -689,12 +988,24 @@ mod tests {
 
         for (width, height) in [(120, 30), (80, 24)] {
             let view = screen(&state, now, width, height);
-            assert!(view.contains("aspen3  [ON]"), "{view}");
-            assert!(view.contains("britton-desktop  [ON]"), "{view}");
-            assert!(view.contains("CPU 42.0%"), "{view}");
-            assert!(view.contains("CPU 84.0%"), "{view}");
-            assert!(view.contains("/home"), "{view}");
-            assert!(view.contains("desktop-task"), "{view}");
+            let titles = view.lines().nth(1).unwrap();
+            assert!(
+                titles.contains("aspen3") && titles.contains("britton-desktop"),
+                "{view}"
+            );
+            assert_eq!(titles.matches(" ON ").count(), 2, "{view}");
+            assert!(view.contains("42.0%") && view.contains("84.0%"), "{view}");
+            assert!(
+                view.contains("AMD card0") && view.contains("AMD card1"),
+                "{view}"
+            );
+            assert!(view.contains("50%") && view.contains("87%"), "{view}");
+            assert!(view.contains("VRAM") && view.contains("/home"), "{view}");
+            if width == 80 {
+                assert!(view.contains("512.0 MiB/1.0 GiB"), "{view}");
+                assert!(view.contains("/very-") && view.contains("…"), "{view}");
+            }
+            assert!(view.contains("1234") && view.contains("desktop-"), "{view}");
             assert!(!view.contains("untrusted-reported-name"), "{view}");
         }
 
@@ -706,10 +1017,20 @@ mod tests {
             now,
         );
         let view = screen(&state, now, 80, 24);
-        assert!(view.contains("aspen3  [ON]"), "{view}");
-        assert!(view.contains("britton-desktop  [OFF]"), "{view}");
-        assert!(view.contains("Error: unreachable"), "{view}");
-        assert!(view.contains("CPU 84.0%"), "{view}");
+        let titles = view.lines().nth(1).unwrap();
+        assert!(
+            titles.contains("aspen3") && titles.contains("britton-desktop"),
+            "{view}"
+        );
+        assert!(
+            titles.contains(" ON ") && titles.contains(" OFF "),
+            "{view}"
+        );
+        assert!(view.contains("Last poll failed: unreachable"), "{view}");
+        assert!(
+            view.contains("84.0%") && view.contains("AMD card1"),
+            "{view}"
+        );
     }
 
     #[test]
@@ -730,23 +1051,68 @@ mod tests {
         let viewport = Rect::new(0, 0, 80, 22);
         let first = screen(&state, now, 80, 24);
         assert!(
-            first.contains("first  [ON]") && first.contains("second  [ON]"),
+            first.contains("first") && first.contains("second"),
             "{first}"
         );
-        assert!(!first.contains("third  [ON]"), "{first}");
+        assert!(!first.contains("third"), "{first}");
 
         state.scroll(1, viewport);
         let next = screen(&state, now, 80, 24);
-        assert!(next.contains("third  [ON]"), "{next}");
-        assert!(next.contains("CPU 30.0%"), "{next}");
-        assert!(!next.contains("first  [ON]"), "{next}");
+        assert!(next.contains("third") && next.contains("30.0%"), "{next}");
+        assert!(!next.contains("first"), "{next}");
 
         state.scroll(-1, viewport);
-        assert!(screen(&state, now, 80, 24).contains("first  [ON]"));
+        assert!(screen(&state, now, 80, 24).contains("first"));
         let narrow = Rect::new(0, 0, 40, 22);
         state.scroll(1, narrow);
         let next = screen(&state, now, 40, 24);
-        assert!(next.contains("second  [ON]"), "{next}");
-        assert!(!next.contains("first  [ON]"), "{next}");
+        assert!(next.contains("second"), "{next}");
+        assert!(!next.contains("first"), "{next}");
+    }
+    #[test]
+    fn missing_gpu_telemetry_is_distinct_from_a_reported_zero() {
+        let now = Instant::now();
+        let mut old = serde_json::to_value(snapshot()).unwrap();
+        old.as_object_mut().unwrap().remove("gpus");
+        let old: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(old.gpus.is_none());
+        let mut state = Dashboard::new(vec!["old-agent".into()]);
+        state.update(
+            Update {
+                host_index: 0,
+                result: Ok(old),
+            },
+            now,
+        );
+        let view = screen(&state, now, 80, 24);
+        assert!(view.contains("GPU telemetry not reported"), "{view}");
+
+        let mut no_gpu = snapshot();
+        no_gpu.gpus = Some(Vec::new());
+        state.update(
+            Update {
+                host_index: 0,
+                result: Ok(no_gpu),
+            },
+            now,
+        );
+        let view = screen(&state, now, 80, 24);
+        assert!(view.contains("GPU counters unavailable"), "{view}");
+
+        let mut idle = snapshot();
+        idle.gpus.as_mut().unwrap()[0].utilization_percent = Some(0.0);
+        state.update(
+            Update {
+                host_index: 0,
+                result: Ok(idle),
+            },
+            now,
+        );
+        let view = screen(&state, now, 80, 24);
+        assert!(view.contains("AMD card0") && view.contains("0%"), "{view}");
+        assert!(
+            !view.contains("unavailable") && !view.contains("not reported"),
+            "{view}"
+        );
     }
 }

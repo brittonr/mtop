@@ -15,6 +15,9 @@ pub struct Snapshot {
     pub rx_bytes_per_second: u64,
     pub tx_bytes_per_second: u64,
     pub disks: Vec<DiskUsage>,
+    /// None when talking to a pre-GPU-telemetry agent; Some([]) when no supported GPU is present.
+    #[serde(default)]
+    pub gpus: Option<Vec<GpuUsage>>,
     pub processes: Vec<ProcessUsage>,
 }
 
@@ -23,6 +26,15 @@ pub struct DiskUsage {
     pub mount: String,
     pub used: u64,
     pub total: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GpuUsage {
+    pub label: String,
+    pub utilization_percent: Option<f32>,
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+    pub temperature_celsius: Option<f32>,
+    pub clock_mhz: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

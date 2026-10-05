@@ -1,9 +1,14 @@
-use std::time::Instant;
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
 use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 
-use crate::model::{DiskUsage, ProcessUsage, Snapshot};
+use crate::model::{DiskUsage, GpuUsage, ProcessUsage, Snapshot};
 
 const MAX_HOST_BYTES: usize = 128;
 const MAX_MOUNT_BYTES: usize = 160;
@@ -11,6 +16,94 @@ const MAX_PROCESS_NAME_BYTES: usize = 96;
 const MAX_CORES: usize = 256;
 const MAX_DISKS: usize = 32;
 const MAX_PROCESSES: usize = 64;
+const MAX_DRM_ENTRIES: usize = 128;
+const MAX_GPUS: usize = 8;
+const DRM_ROOT: &str = "/sys/class/drm";
+
+struct GpuDevice {
+    index: u16,
+    label: String,
+    busy: PathBuf,
+    memory_used: PathBuf,
+    memory_total: PathBuf,
+    temperature: Option<PathBuf>,
+    clock: Option<PathBuf>,
+}
+
+impl GpuDevice {
+    fn sample(&self) -> GpuUsage {
+        GpuUsage {
+            label: self.label.clone(),
+            utilization_percent: read_field(&self.busy, |value| value.parse::<u32>().ok())
+                .filter(|percent| *percent <= 100)
+                .map(|percent| percent as f32),
+            memory_used: read_field(&self.memory_used, |value| value.parse().ok()),
+            memory_total: read_field(&self.memory_total, |value| value.parse().ok())
+                .filter(|total| *total > 0),
+            temperature_celsius: self
+                .temperature
+                .as_ref()
+                .and_then(|path| read_field(path, |value| value.parse::<i64>().ok()))
+                .map(|millidegrees| millidegrees as f32 / 1_000.0)
+                .filter(|degrees| (-50.0..=150.0).contains(degrees)),
+            clock_mhz: self
+                .clock
+                .as_ref()
+                .and_then(|path| read_field(path, |value| value.parse::<u64>().ok()))
+                .and_then(|hertz| u32::try_from(hertz / 1_000_000).ok()),
+        }
+    }
+}
+
+fn read_field<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let mut buffer = [0; 64];
+    let count = File::open(path).ok()?.read(&mut buffer).ok()?;
+    parse(std::str::from_utf8(&buffer[..count]).ok()?.trim())
+}
+
+fn discover_gpus(root: &Path) -> Option<Vec<GpuDevice>> {
+    let mut devices = Vec::new();
+    for entry in fs::read_dir(root).ok()?.take(MAX_DRM_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(index) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("card"))
+            .and_then(|digits| digits.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        let device = entry.path().join("device");
+        if read_field(&device.join("vendor"), |vendor| Some(vendor == "0x1002")) != Some(true) {
+            continue;
+        }
+        let hwmon = fs::read_dir(device.join("hwmon")).ok().and_then(|entries| {
+            entries
+                .take(16)
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    name.to_str().is_some_and(|name| {
+                        name.strip_prefix("hwmon")
+                            .is_some_and(|digits| digits.parse::<u16>().is_ok())
+                    })
+                })
+                .map(|entry| entry.path())
+                .min()
+        });
+        devices.push(GpuDevice {
+            index,
+            label: format!("AMD card{index}"),
+            busy: device.join("gpu_busy_percent"),
+            memory_used: device.join("mem_info_vram_used"),
+            memory_total: device.join("mem_info_vram_total"),
+            temperature: hwmon.as_ref().map(|path| path.join("temp1_input")),
+            clock: hwmon.map(|path| path.join("freq1_input")),
+        });
+    }
+    devices.sort_unstable_by_key(|device| device.index);
+    devices.truncate(MAX_GPUS);
+    Some(devices)
+}
 
 /// Keep counters across requests: sysinfo's CPU and process percentages need two refreshes.
 pub(crate) struct Collector {
@@ -18,6 +111,7 @@ pub(crate) struct Collector {
     system: System,
     disks: Disks,
     networks: Networks,
+    gpu_devices: Option<Vec<GpuDevice>>,
     last_network_refresh: Option<Instant>,
 }
 
@@ -42,6 +136,7 @@ impl Collector {
             system,
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
+            gpu_devices: discover_gpus(Path::new(DRM_ROOT)),
             last_network_refresh: None,
         })
     }
@@ -152,6 +247,10 @@ impl Collector {
             rx_bytes_per_second,
             tx_bytes_per_second,
             disks,
+            gpus: self
+                .gpu_devices
+                .as_ref()
+                .map(|devices| devices.iter().map(GpuDevice::sample).collect()),
             processes,
         }
     }
@@ -225,6 +324,12 @@ mod tests {
             assert!(snapshot.processes.len() <= MAX_PROCESSES);
             assert!(
                 snapshot
+                    .gpus
+                    .as_ref()
+                    .is_none_or(|gpus| gpus.len() <= MAX_GPUS)
+            );
+            assert!(
+                snapshot
                     .disks
                     .iter()
                     .all(|disk| disk.mount.len() <= MAX_MOUNT_BYTES)
@@ -246,5 +351,67 @@ mod tests {
                 (pair[1].cpu_percent, pair[1].memory_bytes, pair[1].pid),
             )));
         }
+    }
+    #[test]
+    fn amdgpu_sysfs_sample_distinguishes_missing_from_zero_and_ignores_other_devices() {
+        let root = tempfile::tempdir().unwrap();
+        let drm = root.path();
+        let amd = drm.join("card7/device");
+        let sensors = amd.join("hwmon/hwmon3");
+        fs::create_dir_all(&sensors).unwrap();
+        fs::write(amd.join("vendor"), "0x1002\n").unwrap();
+        fs::write(amd.join("gpu_busy_percent"), "42\n").unwrap();
+        fs::write(amd.join("mem_info_vram_used"), "536870912\n").unwrap();
+        fs::write(amd.join("mem_info_vram_total"), "2147483648\n").unwrap();
+        fs::write(sensors.join("temp1_input"), "68000\n").unwrap();
+        fs::write(sensors.join("freq1_input"), "2200000000\n").unwrap();
+
+        let other = drm.join("card2/device");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("vendor"), "0x8086\n").unwrap();
+        let connector = drm.join("card1-HDMI-A-1/device");
+        fs::create_dir_all(&connector).unwrap();
+        fs::write(connector.join("vendor"), "0x1002\n").unwrap();
+
+        let devices = discover_gpus(drm).unwrap();
+        assert_eq!(devices.len(), 1);
+        let gpu = devices[0].sample();
+        assert_eq!(gpu.label, "AMD card7");
+        assert_eq!(gpu.utilization_percent, Some(42.0));
+        assert_eq!(gpu.memory_used, Some(536_870_912));
+        assert_eq!(gpu.memory_total, Some(2_147_483_648));
+        assert_eq!(gpu.temperature_celsius, Some(68.0));
+        assert_eq!(gpu.clock_mhz, Some(2200));
+
+        fs::write(amd.join("gpu_busy_percent"), "0\n").unwrap();
+        assert_eq!(devices[0].sample().utilization_percent, Some(0.0));
+        fs::write(amd.join("gpu_busy_percent"), "not a number\n").unwrap();
+        fs::write(amd.join("mem_info_vram_total"), "0\n").unwrap();
+        fs::remove_file(sensors.join("temp1_input")).unwrap();
+        let missing = devices[0].sample();
+        assert_eq!(missing.utilization_percent, None);
+        assert_eq!(missing.memory_total, None);
+        assert_eq!(missing.temperature_celsius, None);
+        assert!(discover_gpus(&drm.join("missing")).is_none());
+        assert!(
+            discover_gpus(drm.join("card2").as_path())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gpu_admission_is_sorted_and_capped() {
+        let root = tempfile::tempdir().unwrap();
+        for index in (0..MAX_GPUS + 2).rev() {
+            let device = root.path().join(format!("card{index}/device"));
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("vendor"), "0x1002\n").unwrap();
+        }
+        let devices = discover_gpus(root.path()).unwrap();
+        assert_eq!(devices.len(), MAX_GPUS);
+        assert_eq!(devices[0].label, "AMD card0");
+        assert_eq!(devices[MAX_GPUS - 1].label, "AMD card7");
+        assert_eq!(devices[0].sample().utilization_percent, None);
     }
 }

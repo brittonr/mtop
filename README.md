@@ -1,6 +1,6 @@
 # meshtop
 
-A read-only, btop-inspired terminal dashboard for explicitly paired systems. Each system runs a small sampler; one terminal connects to them over authenticated Iroh/QUIC. Every visible host gets its own live panel with CPU and per-core utilization, load, memory, swap, network rates, disk usage, uptime, top processes, reachability, and sample age.
+A read-only, btop-inspired terminal dashboard for explicitly paired systems. Each system runs a small sampler; one terminal connects to them over authenticated Iroh/QUIC. Every visible host gets its own colored panel with CPU history and per-core utilization, load, memory, swap, network rates, disk usage, uptime, top processes, reachability, and sample age. On Linux hosts with readable amdgpu DRM sysfs counters, the agent also reports GPU utilization, VRAM used/total, temperature, and clock speed.
 
 ## Install
 
@@ -70,7 +70,7 @@ For a roster file, add `address = "192.0.2.10:4242"` to every `[[hosts]]` entry.
 
 ### Controls and scripted sample
 
-Hosts appear together in a responsive grid instead of requiring selection. If the terminal cannot fit every panel, `j`/`k` or the arrow keys scroll by row; Tab/PageDown and PageUp page through the grid. `q`/Esc exits and restores the terminal. Green `ON` is a recent snapshot, yellow `STALE` means no successful update in 10 seconds, red `OFF` means the last request failed. The last successful sample remains visible with an error and its age; errors are never presented as current readings.
+Hosts appear together in a responsive grid instead of requiring selection. Colored CPU, memory, VRAM, and disk meters make the same per-host values easier to scan; textual status and sample age remain visible without color. If the terminal cannot fit every panel, `j`/`k` or the arrow keys scroll by row; Tab/PageDown and PageUp page through the grid. `q`/Esc exits and restores the terminal. Green `ON` is a recent snapshot, yellow `STALE` means no successful update in 10 seconds, red `OFF` means the last request failed. The last successful sample remains visible with an error and its age; errors are never presented as current readings. A viewer connected to an older agent explicitly says GPU telemetry was not reported, rather than inventing an idle reading.
 
 `meshtop watch --hosts-file hosts.toml --once` fetches one sample per system, prints JSON, and exits nonzero if any configured host fails. Use `--once` for scripts and non-interactive terminals. CPU and process percentages need a sampling interval; the agent warms up before its first reply. Network rates require two successful polls, so they are zero in a one-shot sample.
 
@@ -78,6 +78,6 @@ Hosts appear together in a responsive grid instead of requiring selection. If th
 
 - The agent admits only its configured viewer's authenticated Iroh endpoint ID. The viewer pins every agent ID. An ID is not a hostname, and a reachable relay does not grant telemetry access. One viewer connection is served at a time.
 - The wire protocol has a versioned ALPN, one-byte read-only request, a 64 KiB bounded JSON response, and deadlines. No remote command, process arguments, environment variables, usernames, input injection, or host-control endpoint exists. Process **names** and mount paths are visible to the paired viewer; treat the viewer key and dashboard as sensitive.
-- Collection is capped at 256 CPU cores, 32 nonzero disks, and 64 top processes per sample; up to 64 configured hosts. Each viewer reconnects after failures. A connection failure can still mean local routing, DNS, relay, firewall, host sleep, or network problems; it is not a health diagnosis.
+- Collection is capped at 256 CPU cores, 32 nonzero disks, 64 top processes, and 8 AMD GPUs per sample; up to 64 configured hosts. GPU discovery inspects at most 128 DRM entries at agent startup. AMD counters are read from bounded, read-only sysfs files; missing or inaccessible counters are unavailable, never interpreted as zero. Non-amdgpu devices (including Tenstorrent accelerators) are not GPU telemetry sources for this monitor. Each viewer reconnects after failures. A connection failure can still mean local routing, DNS, relay, firewall, host sleep, or network problems; it is not a health diagnosis.
 - Default Iroh DNS and relays are third-party connectivity dependencies and can observe routing metadata, not the authenticated QUIC sample payload. Direct-only avoids those dependencies but requires reachable UDP addresses.
 - This repository owns the monitor and its maintenance. It does not add Tile workspace telemetry or claim deployment/readiness on arbitrary networks. Repeatability: `cargo test --locked` includes a real local Iroh authorization/snapshot exchange; `watch --once` can exercise two separately keyed local agents. Neither proves WAN/relay availability or arbitrary-host correctness.
