@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     io,
     time::{Duration, Instant},
 };
@@ -14,8 +15,8 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Sparkline, Wrap},
+    text::Line,
+    widgets::{Block, Borders, Paragraph, Sparkline, Wrap},
 };
 use tokio::sync::mpsc::{self, Receiver};
 
@@ -24,6 +25,8 @@ use crate::model::Snapshot;
 const STALE_AFTER: Duration = Duration::from_secs(10);
 const HISTORY_LEN: usize = 48;
 const TOP_PROCESSES: usize = 8;
+const MIN_CARD_WIDTH: u16 = 38;
+const MIN_CARD_HEIGHT: u16 = 14;
 
 pub struct Update {
     pub host_index: usize,
@@ -71,7 +74,7 @@ impl Host {
 
 struct Dashboard {
     hosts: Vec<Host>,
-    selected: usize,
+    scroll_row: usize,
 }
 
 impl Dashboard {
@@ -88,7 +91,7 @@ impl Dashboard {
                     top_processes: [None; TOP_PROCESSES],
                 })
                 .collect(),
-            selected: 0,
+            scroll_row: 0,
         }
     }
 
@@ -116,13 +119,18 @@ impl Dashboard {
         }
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if !self.hosts.is_empty() {
-            self.selected = self
-                .selected
-                .saturating_add_signed(delta)
-                .min(self.hosts.len() - 1);
-        }
+    fn scroll(&mut self, delta: isize, area: Rect) {
+        let (columns, visible_rows) = grid_size(area, self.hosts.len());
+        let max_row = self
+            .hosts
+            .len()
+            .div_ceil(columns)
+            .saturating_sub(visible_rows);
+        self.scroll_row = self
+            .scroll_row
+            .min(max_row)
+            .saturating_add_signed(delta)
+            .min(max_row);
     }
 }
 
@@ -188,22 +196,26 @@ pub fn run(hosts: Vec<String>, mut updates: Receiver<Update>) -> Result<()> {
             if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
                 continue;
             }
-            match key.code {
+            let (direction, page) = match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Char('j') | KeyCode::Down => {
-                    state.move_selection(1);
-                    dirty = true;
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    state.move_selection(-1);
-                    dirty = true;
-                }
-                KeyCode::Tab if !state.hosts.is_empty() => {
-                    state.selected = (state.selected + 1) % state.hosts.len();
-                    dirty = true;
-                }
-                _ => {}
-            }
+                KeyCode::Char('j') | KeyCode::Down => (1, false),
+                KeyCode::Char('k') | KeyCode::Up => (-1, false),
+                KeyCode::Tab | KeyCode::PageDown => (1, true),
+                KeyCode::BackTab | KeyCode::PageUp => (-1, true),
+                _ => continue,
+            };
+            let size = terminal.size()?;
+            let body = Rect::new(0, 0, size.width, size.height.saturating_sub(2));
+            let (_, visible_rows) = grid_size(body, state.hosts.len());
+            state.scroll(
+                if page {
+                    direction * visible_rows as isize
+                } else {
+                    direction
+                },
+                body,
+            );
+            dirty = true;
         }
     }
     Ok(())
@@ -215,7 +227,7 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
         return;
     }
     if area.height < 3 {
-        frame.render_widget(Paragraph::new("meshtop  q: quit  j/k: select"), area);
+        frame.render_widget(Paragraph::new("meshtop  q: quit"), area);
         return;
     }
     let rows = Layout::vertical([
@@ -224,8 +236,26 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
         Constraint::Length(1),
     ])
     .split(area);
+    let body = rows[1];
+    let (columns, visible_rows) = grid_size(body, state.hosts.len());
+    let total_rows = state.hosts.len().div_ceil(columns);
+    let first_row = state
+        .scroll_row
+        .min(total_rows.saturating_sub(visible_rows));
+    let start = first_row * columns;
+    let end = ((first_row + visible_rows) * columns).min(state.hosts.len());
+    let title = if total_rows > visible_rows {
+        format!(
+            "meshtop  •  {} hosts  •  showing {}–{}",
+            state.hosts.len(),
+            start + 1,
+            end
+        )
+    } else {
+        format!("meshtop  •  {} hosts", state.hosts.len())
+    };
     frame.render_widget(
-        Paragraph::new(format!("meshtop  •  {} hosts", state.hosts.len())).style(
+        Paragraph::new(title).style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -233,27 +263,40 @@ fn draw(frame: &mut Frame<'_>, state: &Dashboard, now: Instant) {
         rows[0],
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ or j/k: select   Tab: next   q/Esc: quit")
+        Paragraph::new("q/Esc: quit   ↑/↓ or j/k: scroll   Tab/PgDn: next page   PgUp: previous")
             .style(Style::default().fg(Color::DarkGray)),
         rows[2],
     );
-
-    let (list_area, detail_area) = if rows[1].width >= 58 {
-        let columns =
-            Layout::horizontal([Constraint::Length(30), Constraint::Min(1)]).split(rows[1]);
-        (columns[0], columns[1])
-    } else {
-        let list_height = (state.hosts.len().saturating_add(2).min(6) as u16)
-            .min(rows[1].height.saturating_sub(1))
-            .max(1);
-        let columns =
-            Layout::vertical([Constraint::Length(list_height), Constraint::Min(0)]).split(rows[1]);
-        (columns[0], columns[1])
-    };
-    draw_hosts(frame, list_area, state, now);
-    if detail_area.height > 0 && detail_area.width > 0 {
-        draw_detail(frame, detail_area, state.hosts.get(state.selected), now);
+    if state.hosts.is_empty() {
+        frame.render_widget(Paragraph::new("No hosts configured"), body);
+        return;
     }
+    let card_width = body.width / columns as u16;
+    let card_height = body.height / visible_rows as u16;
+    for (index, host) in state.hosts[start..end].iter().enumerate() {
+        let row = index / columns;
+        let column = index % columns;
+        let x = body.x + column as u16 * card_width;
+        let y = body.y + row as u16 * card_height;
+        let width = if column + 1 == columns {
+            body.width - column as u16 * card_width
+        } else {
+            card_width
+        };
+        let height = if row + 1 == visible_rows {
+            body.height - row as u16 * card_height
+        } else {
+            card_height
+        };
+        draw_detail(frame, Rect::new(x, y, width, height), host, now);
+    }
+}
+
+fn grid_size(area: Rect, host_count: usize) -> (usize, usize) {
+    let columns = usize::from((area.width / MIN_CARD_WIDTH).max(1)).min(host_count.max(1));
+    let visible_rows = usize::from((area.height / MIN_CARD_HEIGHT).max(1))
+        .min(host_count.div_ceil(columns).max(1));
+    (columns, visible_rows)
 }
 
 fn status_label(status: Status) -> (&'static str, Color) {
@@ -265,39 +308,7 @@ fn status_label(status: Status) -> (&'static str, Color) {
     }
 }
 
-fn draw_hosts(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, now: Instant) {
-    let items: Vec<_> = state
-        .hosts
-        .iter()
-        .map(|host| {
-            let (status, color) = status_label(host.status(now));
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{status:<5}"), Style::default().fg(color)),
-                Span::raw(format!(" {}", host.label)),
-            ]))
-        })
-        .collect();
-    let list = List::new(items)
-        .block(Block::default().title("Hosts").borders(Borders::ALL))
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        );
-    let mut selected =
-        ListState::default().with_selected(state.hosts.get(state.selected).map(|_| state.selected));
-    frame.render_stateful_widget(list, area, &mut selected);
-}
-
-fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: Option<&Host>, now: Instant) {
-    let Some(host) = host else {
-        frame.render_widget(
-            Paragraph::new("No hosts configured")
-                .block(Block::default().title("Details").borders(Borders::ALL)),
-            area,
-        );
-        return;
-    };
+fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: &Host, now: Instant) {
     let (status, color) = status_label(host.status(now));
     let title = format!("{}  [{status}]  {}", host.label, host.age(now));
     let block = Block::default()
@@ -317,7 +328,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: Option<&Host>, now: Inst
         );
         return;
     };
-    if inner.height < 15 || inner.width < 50 {
+    if inner.width < 50 || inner.height < if host.error.is_some() { 19 } else { 17 } {
         draw_compact(frame, inner, host, snapshot);
     } else {
         draw_full(frame, inner, host, snapshot);
@@ -325,7 +336,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: Option<&Host>, now: Inst
 }
 
 fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot) {
-    let mut lines = Vec::with_capacity(8);
+    let mut lines = Vec::with_capacity(11);
     if let Some(error) = &host.error {
         lines.push(Line::styled(
             format!("Error: {error}"),
@@ -339,14 +350,7 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
         snapshot.load_average[1],
         snapshot.load_average[2]
     )));
-    let cores = snapshot
-        .cores_percent
-        .iter()
-        .enumerate()
-        .map(|(i, percent)| format!("{i}:{percent:.0}%"))
-        .collect::<Vec<_>>()
-        .join("  ");
-    lines.push(Line::raw(format!("Cores {cores}")));
+    lines.push(Line::raw(core_line(snapshot, area.width)));
     lines.push(Line::raw(format!(
         "RAM {} / {}",
         bytes(snapshot.memory_used),
@@ -392,6 +396,19 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn core_line(snapshot: &Snapshot, width: u16) -> String {
+    let mut cores = String::from("Cores");
+    for (index, percent) in snapshot.cores_percent.iter().enumerate() {
+        let previous_len = cores.len();
+        write!(cores, "  {index}:{percent:.0}%").expect("writing to String");
+        if cores.len() > usize::from(width) {
+            cores.truncate(previous_len);
+            break;
+        }
+    }
+    cores
+}
+
 fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot) {
     let sections = Layout::vertical([
         Constraint::Length(if host.error.is_some() { 2 } else { 0 }),
@@ -411,13 +428,7 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
         );
     }
     let cpu = Layout::vertical([Constraint::Length(2), Constraint::Length(3)]).split(sections[1]);
-    let cores = snapshot
-        .cores_percent
-        .iter()
-        .enumerate()
-        .map(|(i, percent)| format!("{i}:{percent:.0}%"))
-        .collect::<Vec<_>>()
-        .join("  ");
+    let cores = core_line(snapshot, cpu[0].width);
     frame.render_widget(
         Paragraph::new(vec![
             Line::raw(format!(
@@ -427,7 +438,7 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
                 snapshot.load_average[1],
                 snapshot.load_average[2]
             )),
-            Line::raw(format!("Cores {cores}")),
+            Line::raw(cores),
         ]),
         cpu[0],
     );
@@ -569,6 +580,21 @@ fn uptime(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{DiskUsage, ProcessUsage};
+    use ratatui::backend::TestBackend;
+
+    fn screen(state: &Dashboard, now: Instant, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, state, now)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     fn snapshot() -> Snapshot {
         Snapshot {
@@ -628,5 +654,99 @@ mod tests {
         );
         assert_eq!(state.hosts[0].status(start + STALE_AFTER), Status::Online);
         assert!(state.hosts[0].error.is_none());
+    }
+    #[test]
+    fn both_hosts_show_live_metrics_and_independent_failure_on_one_screen() {
+        let now = Instant::now();
+        let mut state = Dashboard::new(vec!["aspen3".into(), "britton-desktop".into()]);
+        let mut desktop = snapshot();
+        desktop.cpu_percent = 84.0;
+        desktop.disks.push(DiskUsage {
+            mount: "/home".into(),
+            used: 1024,
+            total: 2048,
+        });
+        desktop.processes.push(ProcessUsage {
+            pid: 1234,
+            name: "desktop-task".into(),
+            cpu_percent: 12.0,
+            memory_bytes: 4096,
+        });
+        state.update(
+            Update {
+                host_index: 0,
+                result: Ok(snapshot()),
+            },
+            now,
+        );
+        state.update(
+            Update {
+                host_index: 1,
+                result: Ok(desktop),
+            },
+            now,
+        );
+
+        for (width, height) in [(120, 30), (80, 24)] {
+            let view = screen(&state, now, width, height);
+            assert!(view.contains("aspen3  [ON]"), "{view}");
+            assert!(view.contains("britton-desktop  [ON]"), "{view}");
+            assert!(view.contains("CPU 42.0%"), "{view}");
+            assert!(view.contains("CPU 84.0%"), "{view}");
+            assert!(view.contains("/home"), "{view}");
+            assert!(view.contains("desktop-task"), "{view}");
+            assert!(!view.contains("untrusted-reported-name"), "{view}");
+        }
+
+        state.update(
+            Update {
+                host_index: 1,
+                result: Err("unreachable".into()),
+            },
+            now,
+        );
+        let view = screen(&state, now, 80, 24);
+        assert!(view.contains("aspen3  [ON]"), "{view}");
+        assert!(view.contains("britton-desktop  [OFF]"), "{view}");
+        assert!(view.contains("Error: unreachable"), "{view}");
+        assert!(view.contains("CPU 84.0%"), "{view}");
+    }
+
+    #[test]
+    fn extra_hosts_scroll_by_rows_when_the_terminal_cannot_fit_them() {
+        let now = Instant::now();
+        let mut state = Dashboard::new(vec!["first".into(), "second".into(), "third".into()]);
+        for index in 0..3 {
+            let mut sample = snapshot();
+            sample.cpu_percent = 10.0 * (index + 1) as f32;
+            state.update(
+                Update {
+                    host_index: index,
+                    result: Ok(sample),
+                },
+                now,
+            );
+        }
+        let viewport = Rect::new(0, 0, 80, 22);
+        let first = screen(&state, now, 80, 24);
+        assert!(
+            first.contains("first  [ON]") && first.contains("second  [ON]"),
+            "{first}"
+        );
+        assert!(!first.contains("third  [ON]"), "{first}");
+
+        state.scroll(1, viewport);
+        let next = screen(&state, now, 80, 24);
+        assert!(next.contains("third  [ON]"), "{next}");
+        assert!(next.contains("CPU 30.0%"), "{next}");
+        assert!(!next.contains("first  [ON]"), "{next}");
+
+        state.scroll(-1, viewport);
+        assert!(screen(&state, now, 80, 24).contains("first  [ON]"));
+        let narrow = Rect::new(0, 0, 40, 22);
+        state.scroll(1, narrow);
+        let next = screen(&state, now, 40, 24);
+        assert!(next.contains("second  [ON]"), "{next}");
+        assert!(!next.contains("first  [ON]"), "{next}");
     }
 }

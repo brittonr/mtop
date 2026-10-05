@@ -1,6 +1,6 @@
 # meshtop
 
-A read-only, btop-inspired terminal dashboard for explicitly paired systems. Each system runs a small sampler; one terminal connects to them over authenticated Iroh/QUIC. CPU and per-core utilization, load, memory, swap, network rates, disk usage, uptime, and top processes appear alongside per-host reachability and sample age.
+A read-only, btop-inspired terminal dashboard for explicitly paired systems. Each system runs a small sampler; one terminal connects to them over authenticated Iroh/QUIC. Every visible host gets its own live panel with CPU and per-core utilization, load, memory, swap, network rates, disk usage, uptime, top processes, reachability, and sample age.
 
 ## Install
 
@@ -70,7 +70,7 @@ For a roster file, add `address = "192.0.2.10:4242"` to every `[[hosts]]` entry.
 
 ### Controls and scripted sample
 
-`j`/`k` or arrow keys select a system; Tab cycles; `q`/Esc exits and restores the terminal. Green `ON` is a recent snapshot, yellow `STALE` means no successful update in 10 seconds, red `OFF` means the last request failed. The last successful sample remains visible with an error and its age; errors are never presented as current readings.
+Hosts appear together in a responsive grid instead of requiring selection. If the terminal cannot fit every panel, `j`/`k` or the arrow keys scroll by row; Tab/PageDown and PageUp page through the grid. `q`/Esc exits and restores the terminal. Green `ON` is a recent snapshot, yellow `STALE` means no successful update in 10 seconds, red `OFF` means the last request failed. The last successful sample remains visible with an error and its age; errors are never presented as current readings.
 
 `meshtop watch --hosts-file hosts.toml --once` fetches one sample per system, prints JSON, and exits nonzero if any configured host fails. Use `--once` for scripts and non-interactive terminals. CPU and process percentages need a sampling interval; the agent warms up before its first reply. Network rates require two successful polls, so they are zero in a one-shot sample.
 
