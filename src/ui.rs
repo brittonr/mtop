@@ -417,7 +417,12 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
             CYAN,
         ));
     }
-    lines.push(cpu_line(snapshot, 8, false));
+    lines.push(cpu_line(
+        snapshot,
+        8,
+        false,
+        (!headings).then_some(area.width),
+    ));
     lines.push(Line::styled(
         core_line(snapshot, area.width),
         Style::default().fg(MUTED),
@@ -544,16 +549,36 @@ fn meter(percent: f64, width: usize, color: Color) -> [Span<'static>; 2] {
     ]
 }
 
-fn cpu_line(snapshot: &Snapshot, width: usize, with_load: bool) -> Line<'static> {
+fn cpu_line(
+    snapshot: &Snapshot,
+    width: usize,
+    with_load: bool,
+    compact_width: Option<u16>,
+) -> Line<'static> {
     let [filled, empty] = meter(
         f64::from(snapshot.cpu_percent),
         width,
         cpu_color(f64::from(snapshot.cpu_percent)),
     );
+    let percentage = format!("{:>5.1}% ", snapshot.cpu_percent);
+    let label = if let Some(area_width) = compact_width {
+        let model = snapshot.cpu_model.as_deref().unwrap_or("model unavailable");
+        let available =
+            usize::from(area_width).saturating_sub("CPU ".len() + percentage.len() + width + 1);
+        let short = clipped(model, available);
+        let label = if short.len() < model.len() && available > 0 {
+            format!("CPU {}… ", clipped(model, available - 1))
+        } else {
+            format!("CPU {short} ")
+        };
+        Span::styled(label, Style::default().fg(MUTED))
+    } else {
+        Span::styled("CPU ", Style::default().fg(MUTED))
+    };
     let mut spans = vec![
-        Span::styled("CPU ", Style::default().fg(MUTED)),
+        label,
         Span::styled(
-            format!("{:>5.1}% ", snapshot.cpu_percent),
+            percentage,
             Style::default()
                 .fg(cpu_color(f64::from(snapshot.cpu_percent)))
                 .add_modifier(Modifier::BOLD),
@@ -777,7 +802,7 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
                 ),
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             ),
-            cpu_line(snapshot, 10, true),
+            cpu_line(snapshot, 10, true, None),
             Line::styled(
                 core_line(snapshot, cpu[0].width),
                 Style::default().fg(MUTED),
@@ -1078,6 +1103,39 @@ mod tests {
             view.contains("84.0%") && view.contains("AMD Strix Halo"),
             "{view}"
         );
+    }
+
+    #[test]
+    fn short_cards_keep_cpu_model_and_utilization_visible() {
+        let now = Instant::now();
+        let mut state = Dashboard::new(vec!["aspen3".into(), "britton-desktop".into()]);
+        for index in 0..2 {
+            let mut sample = snapshot();
+            if index == 1 {
+                sample.cpu_model = Some("AMD Ryzen AI 9 HX 370 w/ Radeon 890M".into());
+                sample.cpu_percent = 84.0;
+            }
+            state.update(
+                Update {
+                    host_index: index,
+                    result: Ok(sample),
+                },
+                now,
+            );
+        }
+        let view = screen(&state, now, 74, 38);
+        assert!(
+            view.lines()
+                .any(|line| line.contains("AMD Ryzen 9 9950X") && line.contains("42.0%")),
+            "{view}"
+        );
+        assert!(
+            view.lines()
+                .any(|line| line.contains("AMD Ryzen AI 9 HX 370 w/ Radeon 890M")
+                    && line.contains("84.0%")),
+            "{view}"
+        );
+        assert!(view.contains("AMD Granite Ridge"), "{view}");
     }
 
     #[test]

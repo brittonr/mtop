@@ -72,6 +72,10 @@ For a roster file, add `address = "192.0.2.10:4242"` to every `[[hosts]]` entry.
 
 Hosts appear together in a responsive grid instead of requiring selection. Colored CPU, memory, VRAM, and disk meters make the same per-host values easier to scan; textual status and sample age remain visible without color. If the terminal cannot fit every panel, `j`/`k` or the arrow keys scroll by row; Tab/PageDown and PageUp page through the grid. `q`/Esc exits and restores the terminal. Green `ON` is a recent snapshot, yellow `STALE` means no successful update in 10 seconds, red `OFF` means the last request failed. The last successful sample remains visible with an error and its age; errors are never presented as current readings. A viewer connected to an older agent explicitly says GPU telemetry was not reported, rather than inventing an idle reading.
 
+CPU and GPU model labels stay visible in compact cards. A short CPU card keeps
+the reported model and utilization on the same line, truncating the name before
+the percentage and meter; taller cards show separate model rows.
+
 `meshtop watch --hosts-file hosts.toml --once` fetches one sample per system, prints JSON, and exits nonzero if any configured host fails. Use `--once` for scripts and non-interactive terminals. CPU and process percentages need a sampling interval; the agent warms up before its first reply. Network rates require two successful polls, so they are zero in a one-shot sample.
 
 ## Scope and security
