@@ -11,6 +11,7 @@ use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 use crate::model::{DiskUsage, GpuUsage, ProcessUsage, Snapshot};
 
 const MAX_HOST_BYTES: usize = 128;
+const MAX_HARDWARE_BYTES: usize = 96;
 const MAX_MOUNT_BYTES: usize = 160;
 const MAX_PROCESS_NAME_BYTES: usize = 96;
 const MAX_CORES: usize = 256;
@@ -19,6 +20,7 @@ const MAX_PROCESSES: usize = 64;
 const MAX_DRM_ENTRIES: usize = 128;
 const MAX_GPUS: usize = 8;
 const DRM_ROOT: &str = "/sys/class/drm";
+const UDEV_DATA_ROOT: &str = "/run/udev/data";
 
 struct GpuDevice {
     index: u16,
@@ -61,7 +63,34 @@ fn read_field<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T
     parse(std::str::from_utf8(&buffer[..count]).ok()?.trim())
 }
 
-fn discover_gpus(root: &Path) -> Option<Vec<GpuDevice>> {
+fn gpu_model(device: &Path, udev_root: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(device).ok()?;
+    let slot = canonical.file_name()?.to_str()?;
+    if slot.len() > 16
+        || !slot.contains(':')
+        || !slot
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+    {
+        return None;
+    }
+    let mut data = String::new();
+    File::open(udev_root.join(format!("+pci:{slot}")))
+        .ok()?
+        .take(4097)
+        .read_to_string(&mut data)
+        .ok()?;
+    if data.len() > 4096 {
+        return None;
+    }
+    data.lines()
+        .find_map(|line| line.strip_prefix("E:ID_MODEL_FROM_DATABASE="))
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(|model| sanitize_label(format!("AMD {model}"), MAX_HARDWARE_BYTES))
+}
+
+fn discover_gpus(root: &Path, udev_root: &Path) -> Option<Vec<GpuDevice>> {
     let mut devices = Vec::new();
     for entry in fs::read_dir(root).ok()?.take(MAX_DRM_ENTRIES).flatten() {
         let name = entry.file_name();
@@ -92,7 +121,15 @@ fn discover_gpus(root: &Path) -> Option<Vec<GpuDevice>> {
         });
         devices.push(GpuDevice {
             index,
-            label: format!("AMD card{index}"),
+            label: gpu_model(&device, udev_root).unwrap_or_else(|| {
+                read_field(&device.join("device"), |id| {
+                    u16::from_str_radix(id.trim_start_matches("0x"), 16).ok()
+                })
+                .map_or_else(
+                    || format!("AMD GPU (card{index}; model unavailable)"),
+                    |id| format!("AMD PCI 1002:{id:04X} (card{index})"),
+                )
+            }),
             busy: device.join("gpu_busy_percent"),
             memory_used: device.join("mem_info_vram_used"),
             memory_total: device.join("mem_info_vram_total"),
@@ -108,6 +145,7 @@ fn discover_gpus(root: &Path) -> Option<Vec<GpuDevice>> {
 /// Keep counters across requests: sysinfo's CPU and process percentages need two refreshes.
 pub(crate) struct Collector {
     host: String,
+    cpu_model: Option<String>,
     system: System,
     disks: Disks,
     networks: Networks,
@@ -123,6 +161,11 @@ impl Collector {
         let host = sanitize_label(host, MAX_HOST_BYTES);
         let mut system = System::new();
         system.refresh_cpu_usage();
+        let cpu_model = system
+            .cpus()
+            .first()
+            .map(|cpu| sanitize_label(cpu.brand().trim().to_owned(), MAX_HARDWARE_BYTES))
+            .filter(|model| !model.is_empty());
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -133,10 +176,11 @@ impl Collector {
         );
         Ok(Self {
             host,
+            cpu_model,
             system,
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
-            gpu_devices: discover_gpus(Path::new(DRM_ROOT)),
+            gpu_devices: discover_gpus(Path::new(DRM_ROOT), Path::new(UDEV_DATA_ROOT)),
             last_network_refresh: None,
         })
     }
@@ -230,6 +274,7 @@ impl Collector {
         let load = System::load_average();
         Snapshot {
             host: self.host.clone(),
+            cpu_model: self.cpu_model.clone(),
             uptime_seconds: System::uptime(),
             cpu_percent: finite_percent(self.system.global_cpu_usage()),
             cores_percent: self
@@ -316,6 +361,12 @@ mod tests {
         let first = sampler.sample();
         let second = sampler.sample();
         assert!(first.host.len() <= MAX_HOST_BYTES);
+        assert!(
+            first
+                .cpu_model
+                .as_ref()
+                .is_none_or(|model| model.len() <= MAX_HARDWARE_BYTES)
+        );
         assert_eq!(first.rx_bytes_per_second, 0);
         assert_eq!(first.tx_bytes_per_second, 0);
         for snapshot in [&first, &second] {
@@ -360,6 +411,7 @@ mod tests {
         let sensors = amd.join("hwmon/hwmon3");
         fs::create_dir_all(&sensors).unwrap();
         fs::write(amd.join("vendor"), "0x1002\n").unwrap();
+        fs::write(amd.join("device"), "0x1586\n").unwrap();
         fs::write(amd.join("gpu_busy_percent"), "42\n").unwrap();
         fs::write(amd.join("mem_info_vram_used"), "536870912\n").unwrap();
         fs::write(amd.join("mem_info_vram_total"), "2147483648\n").unwrap();
@@ -373,10 +425,10 @@ mod tests {
         fs::create_dir_all(&connector).unwrap();
         fs::write(connector.join("vendor"), "0x1002\n").unwrap();
 
-        let devices = discover_gpus(drm).unwrap();
+        let devices = discover_gpus(drm, &drm.join("udev")).unwrap();
         assert_eq!(devices.len(), 1);
         let gpu = devices[0].sample();
-        assert_eq!(gpu.label, "AMD card7");
+        assert_eq!(gpu.label, "AMD PCI 1002:1586 (card7)");
         assert_eq!(gpu.utilization_percent, Some(42.0));
         assert_eq!(gpu.memory_used, Some(536_870_912));
         assert_eq!(gpu.memory_total, Some(2_147_483_648));
@@ -392,11 +444,46 @@ mod tests {
         assert_eq!(missing.utilization_percent, None);
         assert_eq!(missing.memory_total, None);
         assert_eq!(missing.temperature_celsius, None);
-        assert!(discover_gpus(&drm.join("missing")).is_none());
+        assert!(discover_gpus(&drm.join("missing"), &drm.join("udev")).is_none());
         assert!(
-            discover_gpus(drm.join("card2").as_path())
+            discover_gpus(drm.join("card2").as_path(), &drm.join("udev"))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_model_uses_udev_pci_name_and_falls_back_when_missing_or_oversized() {
+        let root = tempfile::tempdir().unwrap();
+        let drm = root.path().join("drm");
+        let card = drm.join("card3");
+        let pci = root.path().join("0000:c5:00.0");
+        let udev = root.path().join("udev");
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&pci).unwrap();
+        fs::create_dir_all(&udev).unwrap();
+        std::os::unix::fs::symlink(&pci, card.join("device")).unwrap();
+        fs::write(pci.join("vendor"), "0x1002\n").unwrap();
+        fs::write(pci.join("device"), "0x150e\n").unwrap();
+        let entry = udev.join("+pci:0000:c5:00.0");
+        fs::write(
+            &entry,
+            "E:ID_MODEL_FROM_DATABASE=Strix [Radeon 880M / 890M]\n",
+        )
+        .unwrap();
+        let named = discover_gpus(&drm, &udev).unwrap();
+        assert_eq!(named[0].label, "AMD Strix [Radeon 880M / 890M]");
+
+        fs::write(&entry, "E:ID_MODEL_FROM_DATABASE=\n").unwrap();
+        assert_eq!(
+            discover_gpus(&drm, &udev).unwrap()[0].label,
+            "AMD PCI 1002:150E (card3)"
+        );
+        fs::write(&entry, "x".repeat(4097)).unwrap();
+        assert_eq!(
+            discover_gpus(&drm, &udev).unwrap()[0].label,
+            "AMD PCI 1002:150E (card3)"
         );
     }
 
@@ -408,10 +495,13 @@ mod tests {
             fs::create_dir_all(&device).unwrap();
             fs::write(device.join("vendor"), "0x1002\n").unwrap();
         }
-        let devices = discover_gpus(root.path()).unwrap();
+        let devices = discover_gpus(root.path(), &root.path().join("udev")).unwrap();
         assert_eq!(devices.len(), MAX_GPUS);
-        assert_eq!(devices[0].label, "AMD card0");
-        assert_eq!(devices[MAX_GPUS - 1].label, "AMD card7");
+        assert_eq!(devices[0].label, "AMD GPU (card0; model unavailable)");
+        assert_eq!(
+            devices[MAX_GPUS - 1].label,
+            "AMD GPU (card7; model unavailable)"
+        );
         assert_eq!(devices[0].sample().utilization_percent, None);
     }
 }

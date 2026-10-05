@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub host: String,
+    /// Optional for snapshots from agents that predate hardware naming.
+    #[serde(default)]
+    pub cpu_model: Option<String>,
     pub uptime_seconds: u64,
     pub cpu_percent: f32,
     pub cores_percent: Vec<f32>,

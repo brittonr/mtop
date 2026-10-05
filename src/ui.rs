@@ -388,7 +388,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, host: &Host, now: Instant) {
         );
         return;
     };
-    if inner.width < 50 || inner.height < if host.error.is_some() { 22 } else { 20 } {
+    if inner.width < 50 || inner.height < if host.error.is_some() { 23 } else { 21 } {
         draw_compact(frame, inner, host, snapshot);
     } else {
         draw_full(frame, inner, host, snapshot);
@@ -410,7 +410,12 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
         ));
     }
     if headings {
-        lines.push(Line::styled(" ── CPU / LOAD", Style::default().fg(CYAN)));
+        lines.push(hardware_heading(
+            " ── CPU: ",
+            snapshot.cpu_model.as_deref().unwrap_or("model unavailable"),
+            area.width,
+            CYAN,
+        ));
     }
     lines.push(cpu_line(snapshot, 8, false));
     lines.push(Line::styled(
@@ -445,10 +450,19 @@ fn draw_compact(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snaps
         6,
     ));
     if headings {
-        lines.push(Line::styled(" ── GRAPHICS", Style::default().fg(PURPLE)));
+        if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
+            lines.push(hardware_heading(
+                " ── GPU: ",
+                &gpu.label,
+                area.width,
+                PURPLE,
+            ));
+        } else {
+            lines.push(Line::styled(" ── GRAPHICS", Style::default().fg(PURPLE)));
+        }
     }
     if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
-        lines.extend(gpu_lines(gpu, true));
+        lines.extend(gpu_lines(gpu, true, !headings));
     } else {
         lines.push(gpu_unavailable(snapshot));
     }
@@ -596,6 +610,17 @@ fn clipped(value: &str, chars: usize) -> &str {
         .map_or(value, |(end, _)| &value[..end])
 }
 
+fn hardware_heading(prefix: &str, model: &str, width: u16, color: Color) -> Line<'static> {
+    let available = usize::from(width).saturating_sub(prefix.len());
+    let short = clipped(model, available);
+    let label = if short.len() < model.len() && available > 0 {
+        format!("{prefix}{}…", clipped(model, available - 1))
+    } else {
+        format!("{prefix}{short}")
+    };
+    Line::styled(label, Style::default().fg(color))
+}
+
 fn disk_line(disk: &DiskUsage, compact: bool) -> Line<'static> {
     let percent = ratio(disk.used, disk.total);
     let mount = if compact {
@@ -667,11 +692,18 @@ fn gpu_unavailable(snapshot: &Snapshot) -> Line<'static> {
     )
 }
 
-fn gpu_lines(gpu: &GpuUsage, compact: bool) -> [Line<'static>; 2] {
-    let mut activity = vec![Span::styled(
-        format!("{} ", gpu.label),
-        Style::default().fg(PURPLE).add_modifier(Modifier::BOLD),
-    )];
+fn gpu_lines<'a>(gpu: &'a GpuUsage, compact: bool, show_label: bool) -> [Line<'a>; 2] {
+    let mut activity = vec![
+        Span::styled(
+            if show_label {
+                gpu.label.as_str()
+            } else {
+                "GPU"
+            },
+            Style::default().fg(PURPLE).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
     if let Some(percent) = gpu.utilization_percent {
         activity.push(Span::styled(
             format!("{percent:.0}% "),
@@ -713,13 +745,13 @@ fn section(title: &'static str) -> Block<'static> {
 
 fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot) {
     let gpu_height = if snapshot.gpus.as_ref().is_some_and(|gpus| !gpus.is_empty()) {
-        3
+        4
     } else {
         2
     };
     let sections = Layout::vertical([
         Constraint::Length(if host.error.is_some() { 2 } else { 0 }),
-        Constraint::Length(5),
+        Constraint::Length(6),
         Constraint::Length(3),
         Constraint::Length(gpu_height),
         Constraint::Length(3),
@@ -735,9 +767,16 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
             sections[0],
         );
     }
-    let cpu = Layout::vertical([Constraint::Length(2), Constraint::Length(3)]).split(sections[1]);
+    let cpu = Layout::vertical([Constraint::Length(3), Constraint::Length(3)]).split(sections[1]);
     frame.render_widget(
         Paragraph::new(vec![
+            Line::styled(
+                format!(
+                    "CPU  {}",
+                    snapshot.cpu_model.as_deref().unwrap_or("model unavailable")
+                ),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
             cpu_line(snapshot, 10, true),
             Line::styled(
                 core_line(snapshot, cpu[0].width),
@@ -763,8 +802,12 @@ fn draw_full(frame: &mut Frame<'_>, area: Rect, host: &Host, snapshot: &Snapshot
         sections[2],
     );
     let graphics = if let Some(gpu) = snapshot.gpus.as_ref().and_then(|gpus| gpus.first()) {
-        let [activity, vram] = gpu_lines(gpu, false);
-        vec![activity, vram]
+        let [activity, vram] = gpu_lines(gpu, false, false);
+        vec![
+            Line::styled(gpu.label.as_str(), Style::default().fg(PURPLE)),
+            activity,
+            vram,
+        ]
     } else {
         vec![gpu_unavailable(snapshot)]
     };
@@ -881,6 +924,7 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             host: "untrusted-reported-name".to_owned(),
+            cpu_model: Some("AMD Ryzen 9 9950X".into()),
             uptime_seconds: 60,
             cpu_percent: 42.0,
             cores_percent: vec![42.0],
@@ -893,7 +937,7 @@ mod tests {
             tx_bytes_per_second: 4,
             disks: Vec::new(),
             gpus: Some(vec![GpuUsage {
-                label: "AMD card0".into(),
+                label: "AMD Granite Ridge [Radeon Graphics]".into(),
                 utilization_percent: Some(50.0),
                 memory_used: Some(1),
                 memory_total: Some(2),
@@ -951,8 +995,11 @@ mod tests {
         let mut state = Dashboard::new(vec!["aspen3".into(), "britton-desktop".into()]);
         let mut desktop = snapshot();
         desktop.cpu_percent = 84.0;
+        desktop.cpu_model = Some("AMD Ryzen AI Max+ 395".into());
         if let Some(gpu) = desktop.gpus.as_mut().and_then(|gpus| gpus.first_mut()) {
-            gpu.label = "AMD card1".into();
+            gpu.label =
+                "AMD Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics]"
+                    .into();
             gpu.utilization_percent = Some(87.0);
         }
         desktop.disks.push(DiskUsage {
@@ -995,10 +1042,10 @@ mod tests {
             );
             assert_eq!(titles.matches(" ON ").count(), 2, "{view}");
             assert!(view.contains("42.0%") && view.contains("84.0%"), "{view}");
-            assert!(
-                view.contains("AMD card0") && view.contains("AMD card1"),
-                "{view}"
-            );
+            assert!(view.contains("AMD Ryzen 9 9950X"), "{view}");
+            assert!(view.contains("AMD Ryzen AI Max+ 395"), "{view}");
+            assert!(view.contains("AMD Granite Ridge"), "{view}");
+            assert!(view.contains("AMD Strix Halo"), "{view}");
             assert!(view.contains("50%") && view.contains("87%"), "{view}");
             assert!(view.contains("VRAM") && view.contains("/home"), "{view}");
             if width == 80 {
@@ -1028,9 +1075,27 @@ mod tests {
         );
         assert!(view.contains("Last poll failed: unreachable"), "{view}");
         assert!(
-            view.contains("84.0%") && view.contains("AMD card1"),
+            view.contains("84.0%") && view.contains("AMD Strix Halo"),
             "{view}"
         );
+    }
+
+    #[test]
+    fn older_agent_without_cpu_model_has_an_explicit_unknown_label() {
+        let mut old_wire_sample = serde_json::to_value(snapshot()).unwrap();
+        old_wire_sample.as_object_mut().unwrap().remove("cpu_model");
+        let legacy: Snapshot = serde_json::from_value(old_wire_sample).unwrap();
+        let now = Instant::now();
+        let mut state = Dashboard::new(vec!["older-agent".into()]);
+        state.update(
+            Update {
+                host_index: 0,
+                result: Ok(legacy),
+            },
+            now,
+        );
+        let view = screen(&state, now, 40, 24);
+        assert!(view.contains("CPU: model unavailable"), "{view}");
     }
 
     #[test]
@@ -1109,7 +1174,10 @@ mod tests {
             now,
         );
         let view = screen(&state, now, 80, 24);
-        assert!(view.contains("AMD card0") && view.contains("0%"), "{view}");
+        assert!(
+            view.contains("AMD Granite Ridge") && view.contains("GPU 0%"),
+            "{view}"
+        );
         assert!(
             !view.contains("unavailable") && !view.contains("not reported"),
             "{view}"
