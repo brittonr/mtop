@@ -4,10 +4,10 @@ use anyhow::{Context, Result, ensure};
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::time::timeout;
 
-use crate::{collector::Collector, model::Snapshot};
+use crate::{collector::Collector, mesh, model::Snapshot};
 
 pub const ALPN: &[u8] = b"meshtop/snapshot/1";
-const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 - 4; // Include the four-byte header in the 64 KiB wire limit.
+const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 - 4; // Include the four-byte header in the 512 KiB wire limit.
 const REQUEST: u8 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -18,8 +18,9 @@ pub async fn serve(
     endpoint: Endpoint,
     allowed: EndpointId,
     host_name: Option<String>,
+    mesh_port: Option<u16>,
 ) -> Result<()> {
-    let result = serve_inner(&endpoint, allowed, host_name).await;
+    let result = serve_inner(&endpoint, allowed, host_name, mesh_port).await;
     endpoint.close().await;
     result
 }
@@ -28,8 +29,15 @@ async fn serve_inner(
     endpoint: &Endpoint,
     allowed: EndpointId,
     host_name: Option<String>,
+    mesh_port: Option<u16>,
 ) -> Result<()> {
-    let mut collector = Collector::new(host_name)?;
+    let mut collector = Collector::new(host_name, false)?;
+    // Mesh's loopback API is polled separately so a stalled daemon cannot delay snapshots.
+    let mesh_rx = if let Some(port) = mesh_port {
+        Some(mesh::watch_local(port).await?)
+    } else {
+        None
+    };
     // A second CPU refresh needs at least one sysinfo sampling interval;
     // otherwise the first (and --once's only) per-core sample is zero.
     tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
@@ -46,7 +54,11 @@ async fn serve_inner(
                         // A stalled or oversized request cannot monopolize the sampler.
                         let request = timeout(STREAM_TIMEOUT, recv.read_to_end(1)).await;
                         if matches!(&request, Ok(Ok(bytes)) if bytes.as_slice() == [REQUEST]) {
-                            let snapshot = collector.sample();
+                            let mut snapshot = collector.sample();
+                            // Local process details never leave the host, even for the
+                            // viewer authorized to read aggregate telemetry.
+                            redact_remote(&mut snapshot);
+                            snapshot.mesh = mesh_rx.as_ref().map(|rx| rx.borrow().clone());
                             if let Ok(frame) = encode_snapshot(&snapshot) {
                                 let _ = timeout(STREAM_TIMEOUT, async {
                                     send.write_all(&frame).await?;
@@ -82,9 +94,16 @@ async fn serve_inner(
     Ok(())
 }
 
+fn redact_remote(snapshot: &mut Snapshot) {
+    for process in &mut snapshot.processes {
+        process.command = None;
+        process.user = None;
+    }
+}
+
 fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(snapshot).context("serializing snapshot")?;
-    ensure!(body.len() <= MAX_SNAPSHOT_BYTES, "snapshot exceeds 64 KiB");
+    ensure!(body.len() <= MAX_SNAPSHOT_BYTES, "snapshot exceeds 512 KiB");
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
     frame.extend_from_slice(&body);
@@ -94,7 +113,7 @@ fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
 fn decode_snapshot(frame: &[u8]) -> Result<Snapshot> {
     ensure!(frame.len() >= 4, "truncated snapshot header");
     let len = u32::from_be_bytes(frame[..4].try_into()?) as usize;
-    ensure!(len <= MAX_SNAPSHOT_BYTES, "snapshot exceeds 64 KiB");
+    ensure!(len <= MAX_SNAPSHOT_BYTES, "snapshot exceeds 512 KiB");
     ensure!(frame.len() == len + 4, "invalid snapshot length");
     serde_json::from_slice(&frame[4..]).context("decoding snapshot")
 }
@@ -132,9 +151,41 @@ mod tests {
         frame = 5u32.to_be_bytes().to_vec();
         frame.push(b'x');
         assert!(decode_snapshot(&frame).is_err());
-        let mut snapshot = Collector::new(Some("frame".into())).unwrap().sample();
+        let mut snapshot = Collector::new(Some("frame".into()), false)
+            .unwrap()
+            .sample();
         snapshot.host = "x".repeat(MAX_SNAPSHOT_BYTES + 1);
         assert!(encode_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn remote_snapshot_excludes_process_identity_details() {
+        let mut snapshot = Collector::new(Some("privacy".into()), false)
+            .unwrap()
+            .sample();
+        assert!(
+            snapshot
+                .processes
+                .iter()
+                .all(|process| process.user.is_none() && process.command.is_none())
+        );
+        snapshot.processes = vec![crate::model::ProcessUsage {
+            pid: 42,
+            name: "sensitive".into(),
+            cpu_percent: 1.0,
+            memory_bytes: 1024,
+            parent_pid: None,
+            threads: None,
+            user: Some("account".into()),
+            command: Some("program --secret".into()),
+            status: None,
+            start_time: None,
+        }];
+        redact_remote(&mut snapshot);
+        let decoded = decode_snapshot(&encode_snapshot(&snapshot).unwrap()).unwrap();
+        assert!(decoded.processes[0].user.is_none());
+        assert!(decoded.processes[0].command.is_none());
+        assert_eq!(decoded.processes[0].name, "sensitive");
     }
 
     async fn endpoint(server: bool) -> Endpoint {
@@ -157,6 +208,7 @@ mod tests {
             server.clone(),
             authorized.id(),
             Some("fixture".into()),
+            None,
         ));
 
         if let Ok(wrong) = timeout(
@@ -185,6 +237,13 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.host, "fixture");
         assert!(snapshot.memory_used <= snapshot.memory_total);
+        let (mut command, mut response) = right.open_bi().await.unwrap();
+        command.write_all(&[2]).await.unwrap();
+        command.finish().unwrap();
+        let response = timeout(Duration::from_secs(5), response.read_to_end(16))
+            .await
+            .expect("invalid request must terminate");
+        assert!(response.is_err() || response.unwrap().is_empty());
         right.close(0u32.into(), b"done");
         authorized.close().await;
         intruder.close().await;

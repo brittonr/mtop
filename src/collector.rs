@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -6,17 +7,23 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
 
-use crate::model::{DiskUsage, GpuUsage, ProcessUsage, Snapshot};
+use crate::model::{
+    BatteryUsage, DiskUsage, GpuUsage, NetworkInterfaceUsage, ProcessUsage, Snapshot,
+};
 
 const MAX_HOST_BYTES: usize = 128;
 const MAX_HARDWARE_BYTES: usize = 96;
 const MAX_MOUNT_BYTES: usize = 160;
 const MAX_PROCESS_NAME_BYTES: usize = 96;
+const MAX_PROCESS_COMMAND_BYTES: usize = 128;
+const MAX_USER_BYTES: usize = 64;
+const MAX_INTERFACE_BYTES: usize = 64;
 const MAX_CORES: usize = 256;
 const MAX_DISKS: usize = 32;
-const MAX_PROCESSES: usize = 64;
+const MAX_INTERFACES: usize = 128;
+const MAX_PROCESSES: usize = 1024;
 const MAX_DRM_ENTRIES: usize = 128;
 const MAX_GPUS: usize = 8;
 const DRM_ROOT: &str = "/sys/class/drm";
@@ -57,6 +64,186 @@ impl GpuDevice {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DiskCounters {
+    read_bytes: u64,
+    write_bytes: u64,
+    busy_millis: u64,
+}
+
+fn parse_disk_stat(value: &str) -> Option<DiskCounters> {
+    let mut numbers = value.split_whitespace();
+    let read_bytes = numbers.nth(2)?.parse::<u64>().ok()?.saturating_mul(512);
+    let write_bytes = numbers.nth(3)?.parse::<u64>().ok()?.saturating_mul(512);
+    let busy_millis = numbers.nth(2)?.parse().ok()?;
+    Some(DiskCounters {
+        read_bytes,
+        write_bytes,
+        busy_millis,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn disk_counters(mount: &Path) -> Option<(u64, DiskCounters)> {
+    use std::os::unix::fs::MetadataExt;
+    let device = fs::metadata(mount).ok()?.dev();
+    let path = format!(
+        "/sys/dev/block/{}:{}/stat",
+        libc::major(device),
+        libc::minor(device)
+    );
+    let mut buffer = [0; 256];
+    let count = File::open(path).ok()?.read(&mut buffer).ok()?;
+    if count == buffer.len() {
+        return None;
+    }
+    Some((
+        device,
+        parse_disk_stat(std::str::from_utf8(&buffer[..count]).ok()?)?,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disk_counters(_mount: &Path) -> Option<(u64, DiskCounters)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn discover_cpu_temperature() -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    let mut paths = Vec::new();
+    for entry in entries.take(128).flatten() {
+        let path = entry.path();
+        let is_cpu = read_field(&path.join("name"), |name| {
+            Some(matches!(
+                name,
+                "k10temp" | "coretemp" | "zenpower" | "cpu_thermal" | "peci_cputemp"
+            ))
+        }) == Some(true);
+        if is_cpu {
+            paths.push(path.join("temp1_input"));
+        }
+    }
+    paths.sort_unstable();
+    paths
+        .into_iter()
+        .find(|path| cpu_temperature(path).is_some())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discover_cpu_temperature() -> Option<PathBuf> {
+    None
+}
+
+fn cpu_temperature(path: &Path) -> Option<f32> {
+    read_field(path, |value| value.parse::<i64>().ok())
+        .map(|millidegrees| millidegrees as f32 / 1000.0)
+        .filter(|degrees| (-50.0..=150.0).contains(degrees))
+}
+
+#[cfg(target_os = "linux")]
+fn discover_battery() -> Option<PathBuf> {
+    let mut batteries = Vec::new();
+    for entry in fs::read_dir("/sys/class/power_supply")
+        .ok()?
+        .take(64)
+        .flatten()
+    {
+        let path = entry.path();
+        if read_field(&path.join("type"), |kind| Some(kind == "Battery")) == Some(true) {
+            batteries.push(path);
+        }
+    }
+    batteries.sort_unstable();
+    batteries.into_iter().next()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discover_battery() -> Option<PathBuf> {
+    None
+}
+
+fn sample_battery(path: &Path) -> Option<BatteryUsage> {
+    let percent = read_field(&path.join("capacity"), |value| value.parse::<f32>().ok())
+        .or_else(|| {
+            let now = read_field(&path.join("energy_now"), |value| value.parse::<f32>().ok())
+                .or_else(|| read_field(&path.join("charge_now"), |value| value.parse().ok()))?;
+            let full = read_field(&path.join("energy_full"), |value| value.parse::<f32>().ok())
+                .or_else(|| read_field(&path.join("charge_full"), |value| value.parse().ok()))?;
+            (full > 0.0).then_some(now / full * 100.0)
+        })?
+        .clamp(0.0, 100.0);
+    if !percent.is_finite() {
+        return None;
+    }
+    let status = read_field(&path.join("status"), |status| {
+        Some(sanitize_label(status.to_owned(), 32))
+    })
+    .unwrap_or_else(|| "Unknown".to_owned());
+    let power_watts = read_field(&path.join("power_now"), |value| value.parse::<u64>().ok())
+        .map(|microwatts| microwatts as f32 / 1_000_000.0)
+        .or_else(|| {
+            let microamps =
+                read_field(&path.join("current_now"), |value| value.parse::<u64>().ok())?;
+            let microvolts =
+                read_field(&path.join("voltage_now"), |value| value.parse::<u64>().ok())?;
+            Some(microamps as f64 * microvolts as f64 / 1_000_000_000_000.0)
+                .map(|watts| watts as f32)
+        });
+    Some(BatteryUsage {
+        percent,
+        status,
+        power_watts,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process_threads(pid: u32) -> Option<u32> {
+    let mut bytes = Vec::with_capacity(4096);
+    File::open(format!("/proc/{pid}/status"))
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|threads| threads.trim().parse().ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_threads(_pid: u32) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_command(pid: u32) -> Option<String> {
+    let mut bytes = Vec::with_capacity(MAX_PROCESS_COMMAND_BYTES);
+    File::open(format!("/proc/{pid}/cmdline"))
+        .ok()?
+        .take((MAX_PROCESS_COMMAND_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.truncate(MAX_PROCESS_COMMAND_BYTES);
+    for byte in &mut bytes {
+        if *byte == 0 {
+            *byte = b' ';
+        }
+    }
+    let value = sanitize_label(
+        String::from_utf8_lossy(&bytes).into_owned(),
+        MAX_PROCESS_COMMAND_BYTES,
+    );
+    (!value.trim().is_empty()).then_some(value)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_command(_pid: u32) -> Option<String> {
+    None
+}
 fn read_field<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     let mut buffer = [0; 64];
     let count = File::open(path).ok()?.read(&mut buffer).ok()?;
@@ -149,12 +336,29 @@ pub(crate) struct Collector {
     system: System,
     disks: Disks,
     networks: Networks,
+    users: Option<Users>,
     gpu_devices: Option<Vec<GpuDevice>>,
+    extra_gpus: crate::gpu_backends::ExtraGpus,
+    cpu_temperature: Option<PathBuf>,
+    battery_path: Option<PathBuf>,
+    disk_counters: Vec<(PathBuf, u64, DiskCounters)>,
     last_network_refresh: Option<Instant>,
 }
 
+fn process_refresh(private_details: bool) -> ProcessRefreshKind {
+    let kind = ProcessRefreshKind::nothing()
+        .with_cpu()
+        .with_memory()
+        .without_tasks();
+    if private_details {
+        kind.with_user(UpdateKind::OnlyIfNotSet)
+    } else {
+        kind
+    }
+}
+
 impl Collector {
-    pub(crate) fn new(host_name: Option<String>) -> Result<Self> {
+    pub(crate) fn new(host_name: Option<String>, private_details: bool) -> Result<Self> {
         let host = host_name
             .or_else(System::host_name)
             .context("cannot determine host name")?;
@@ -169,10 +373,7 @@ impl Collector {
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .without_tasks(),
+            process_refresh(private_details),
         );
         Ok(Self {
             host,
@@ -180,7 +381,12 @@ impl Collector {
             system,
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
+            users: private_details.then(Users::new_with_refreshed_list),
             gpu_devices: discover_gpus(Path::new(DRM_ROOT), Path::new(UDEV_DATA_ROOT)),
+            extra_gpus: crate::gpu_backends::ExtraGpus::discover(),
+            cpu_temperature: discover_cpu_temperature(),
+            battery_path: discover_battery(),
+            disk_counters: Vec::new(),
             last_network_refresh: None,
         })
     }
@@ -191,10 +397,7 @@ impl Collector {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .without_tasks(),
+            process_refresh(self.users.is_some()),
         );
         self.disks.refresh(true);
         self.networks.refresh(true);
@@ -203,14 +406,27 @@ impl Collector {
             .last_network_refresh
             .replace(now)
             .map(|then| now.duration_since(then));
-        let rx = self
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        let mut interfaces: Vec<_> = self
             .networks
             .iter()
-            .fold(0u64, |sum, (_, net)| sum.saturating_add(net.received()));
-        let tx = self
-            .networks
-            .iter()
-            .fold(0u64, |sum, (_, net)| sum.saturating_add(net.transmitted()));
+            .map(|(name, net)| {
+                rx = rx.saturating_add(net.received());
+                tx = tx.saturating_add(net.transmitted());
+                NetworkInterfaceUsage {
+                    name: sanitize_label(name.clone(), MAX_INTERFACE_BYTES),
+                    rx_bytes_per_second: interval.map_or(0, |elapsed| {
+                        bytes_per_second(net.received(), elapsed.as_secs_f64())
+                    }),
+                    tx_bytes_per_second: interval.map_or(0, |elapsed| {
+                        bytes_per_second(net.transmitted(), elapsed.as_secs_f64())
+                    }),
+                }
+            })
+            .collect();
+        interfaces.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        interfaces.truncate(MAX_INTERFACES);
         let (rx_bytes_per_second, tx_bytes_per_second) = match interval {
             Some(elapsed) => (
                 bytes_per_second(rx, elapsed.as_secs_f64()),
@@ -219,55 +435,145 @@ impl Collector {
             None => (0, 0),
         };
 
-        let mut disks: Vec<DiskUsage> = self
+        let mut mounted: Vec<_> = self
             .disks
             .iter()
             .filter(|disk| disk.total_space() > 0)
-            .map(|disk| DiskUsage {
-                mount: sanitize_label(
-                    disk.mount_point().to_string_lossy().into_owned(),
-                    MAX_MOUNT_BYTES,
-                ),
-                used: disk.total_space().saturating_sub(disk.available_space()),
-                total: disk.total_space(),
+            .collect();
+        mounted.sort_unstable_by(|a, b| a.mount_point().cmp(b.mount_point()));
+        mounted.truncate(MAX_DISKS);
+        let mut next_counters = Vec::with_capacity(mounted.len());
+        let disks = mounted
+            .into_iter()
+            .map(|disk| {
+                let mount_path = disk.mount_point();
+                let current = disk_counters(mount_path);
+                let previous = current.and_then(|(device, _)| {
+                    self.disk_counters
+                        .iter()
+                        .find(|(path, prior_device, _)| {
+                            path == mount_path && *prior_device == device
+                        })
+                        .map(|(_, _, counters)| *counters)
+                });
+                let seconds = interval.map(|elapsed| elapsed.as_secs_f64());
+                let (read_bytes_per_second, write_bytes_per_second, io_busy_percent) =
+                    match (current, previous, seconds) {
+                        (Some((_, current)), Some(previous), Some(seconds))
+                            if seconds > 0.0
+                                && current.read_bytes >= previous.read_bytes
+                                && current.write_bytes >= previous.write_bytes
+                                && current.busy_millis >= previous.busy_millis =>
+                        {
+                            (
+                                bytes_per_second(current.read_bytes - previous.read_bytes, seconds),
+                                bytes_per_second(
+                                    current.write_bytes - previous.write_bytes,
+                                    seconds,
+                                ),
+                                Some(
+                                    (((current.busy_millis - previous.busy_millis) as f64
+                                        / (seconds * 10.0))
+                                        as f32)
+                                        .clamp(0.0, 100.0),
+                                ),
+                            )
+                        }
+                        _ => (0, 0, None),
+                    };
+                if let Some((device, counters)) = current {
+                    next_counters.push((mount_path.to_path_buf(), device, counters));
+                }
+                DiskUsage {
+                    mount: sanitize_label(
+                        mount_path.to_string_lossy().into_owned(),
+                        MAX_MOUNT_BYTES,
+                    ),
+                    used: disk.total_space().saturating_sub(disk.available_space()),
+                    total: disk.total_space(),
+                    read_bytes_per_second,
+                    write_bytes_per_second,
+                    io_busy_percent,
+                }
             })
             .collect();
-        disks.sort_unstable_by(|a, b| a.mount.cmp(&b.mount));
-        disks.truncate(MAX_DISKS);
+        self.disk_counters = next_counters;
 
-        // Keep just the best references: no per-process names or full process list allocated.
-        let mut top = Vec::with_capacity(MAX_PROCESSES);
-        for process in self.system.processes().values() {
-            let score = (
-                finite_percent(process.cpu_usage()),
-                process.memory(),
-                process.pid().as_u32(),
-            );
-            let position = top.partition_point(|candidate: &&sysinfo::Process| {
-                let other = (
-                    finite_percent(candidate.cpu_usage()),
-                    candidate.memory(),
-                    candidate.pid().as_u32(),
-                );
-                process_before(other, score)
+        // Small hosts include every process. On large hosts, keep CPU-heavy,
+        // memory-heavy, and low-PID processes within the bounded wire sample.
+        let mut candidates: Vec<_> = self.system.processes().values().collect();
+        let cpu_first = |a: &&sysinfo::Process, b: &&sysinfo::Process| {
+            let a = (finite_percent(a.cpu_usage()), a.memory(), a.pid().as_u32());
+            let b = (finite_percent(b.cpu_usage()), b.memory(), b.pid().as_u32());
+            if process_before(a, b) {
+                std::cmp::Ordering::Less
+            } else if process_before(b, a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        };
+        if candidates.len() > MAX_PROCESSES {
+            candidates.sort_unstable_by(cpu_first);
+            let mut selected: Vec<_> = candidates
+                .iter()
+                .take(MAX_PROCESSES * 3 / 8)
+                .copied()
+                .collect();
+            let mut seen: HashSet<_> = selected.iter().map(|process| process.pid()).collect();
+            candidates.sort_unstable_by(|a, b| {
+                b.memory()
+                    .cmp(&a.memory())
+                    .then_with(|| a.pid().as_u32().cmp(&b.pid().as_u32()))
             });
-            if position < MAX_PROCESSES {
-                top.insert(position, process);
-                if top.len() > MAX_PROCESSES {
-                    top.pop();
+            for process in &candidates {
+                if selected.len() >= MAX_PROCESSES * 3 / 4 {
+                    break;
+                }
+                if seen.insert(process.pid()) {
+                    selected.push(*process);
                 }
             }
+            if selected.len() < MAX_PROCESSES {
+                candidates.sort_unstable_by_key(|process| process.pid().as_u32());
+                for process in &candidates {
+                    if selected.len() >= MAX_PROCESSES {
+                        break;
+                    }
+                    if seen.insert(process.pid()) {
+                        selected.push(*process);
+                    }
+                }
+            }
+            candidates = selected;
         }
-        let processes = top
+        candidates.sort_unstable_by(cpu_first);
+        let processes = candidates
             .into_iter()
-            .map(|process| ProcessUsage {
-                pid: process.pid().as_u32(),
-                name: sanitize_label(
-                    process.name().to_string_lossy().into_owned(),
-                    MAX_PROCESS_NAME_BYTES,
-                ),
-                cpu_percent: finite_percent(process.cpu_usage()),
-                memory_bytes: process.memory(),
+            .map(|process| {
+                let pid = process.pid().as_u32();
+                ProcessUsage {
+                    pid,
+                    name: sanitize_label(
+                        process.name().to_string_lossy().into_owned(),
+                        MAX_PROCESS_NAME_BYTES,
+                    ),
+                    cpu_percent: finite_percent(process.cpu_usage()),
+                    memory_bytes: process.memory(),
+                    parent_pid: process.parent().map(|parent| parent.as_u32()),
+                    threads: process_threads(pid),
+                    user: self.users.as_ref().and_then(|users| {
+                        process.user_id().and_then(|uid| {
+                            users
+                                .iter()
+                                .find(|user| user.id() == uid)
+                                .map(|user| sanitize_label(user.name().to_owned(), MAX_USER_BYTES))
+                        })
+                    }),
+                    command: self.users.as_ref().and_then(|_| process_command(pid)),
+                    status: Some(sanitize_label(process.status().to_string(), 32)),
+                    start_time: (process.start_time() > 0).then_some(process.start_time()),
+                }
             })
             .collect();
 
@@ -275,6 +581,26 @@ impl Collector {
         Snapshot {
             host: self.host.clone(),
             cpu_model: self.cpu_model.clone(),
+            cpu_temperature_celsius: self.cpu_temperature.as_deref().and_then(cpu_temperature),
+            cpu_frequency_mhz: read_field(
+                Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+                |value| value.parse::<u32>().ok().map(|khz| khz / 1000),
+            )
+            .filter(|mhz| *mhz > 0)
+            .or_else(|| {
+                read_field(
+                    Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq"),
+                    |value| value.parse::<u32>().ok().map(|khz| khz / 1000),
+                )
+                .filter(|mhz| *mhz > 0)
+            })
+            .or_else(|| {
+                self.system
+                    .cpus()
+                    .first()
+                    .and_then(|cpu| u32::try_from(cpu.frequency()).ok())
+                    .filter(|mhz| *mhz > 0)
+            }),
             uptime_seconds: System::uptime(),
             cpu_percent: finite_percent(self.system.global_cpu_usage()),
             cores_percent: self
@@ -291,11 +617,21 @@ impl Collector {
             swap_total: self.system.total_swap(),
             rx_bytes_per_second,
             tx_bytes_per_second,
+            battery: self.battery_path.as_deref().and_then(sample_battery),
+            interfaces,
             disks,
-            gpus: self
-                .gpu_devices
-                .as_ref()
-                .map(|devices| devices.iter().map(GpuDevice::sample).collect()),
+            gpus: {
+                let mut gpus: Vec<_> = self
+                    .gpu_devices
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|devices| devices.iter().map(GpuDevice::sample))
+                    .collect();
+                gpus.extend(self.extra_gpus.sample());
+                gpus.truncate(MAX_GPUS);
+                Some(gpus)
+            },
+            mesh: None,
             processes,
         }
     }
@@ -356,8 +692,35 @@ mod tests {
     }
 
     #[test]
+    fn disk_stat_sectors_and_busy_millis_use_the_correct_fields() {
+        let sample = parse_disk_stat("2 4 10 30 5 8 20 40 1 50 60").unwrap();
+        assert_eq!(sample.read_bytes, 5120);
+        assert_eq!(sample.write_bytes, 10240);
+        assert_eq!(sample.busy_millis, 50);
+        assert!(parse_disk_stat("2 4 10 30 5 8 20").is_none());
+        assert!(parse_disk_stat("2 4 bogus 30 5 8 20 40 1 50").is_none());
+    }
+
+    #[test]
+    fn battery_sample_preserves_missing_power_and_rejects_bad_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("status"), "Discharging\n").unwrap();
+        fs::write(root.join("energy_now"), "2500\n").unwrap();
+        fs::write(root.join("energy_full"), "10000\n").unwrap();
+        let battery = sample_battery(root).unwrap();
+        assert_eq!(battery.percent, 25.0);
+        assert_eq!(battery.status, "Discharging");
+        assert_eq!(battery.power_watts, None);
+        fs::write(root.join("power_now"), "3000000\n").unwrap();
+        assert_eq!(sample_battery(root).unwrap().power_watts, Some(3.0));
+        fs::write(root.join("energy_full"), "0\n").unwrap();
+        assert!(sample_battery(root).is_none());
+    }
+
+    #[test]
     fn sampler_caps_each_wire_collection() {
-        let mut sampler = Collector::new(Some("é".repeat(130))).unwrap();
+        let mut sampler = Collector::new(Some("é".repeat(130)), true).unwrap();
         let first = sampler.sample();
         let second = sampler.sample();
         assert!(first.host.len() <= MAX_HOST_BYTES);
@@ -372,6 +735,13 @@ mod tests {
         for snapshot in [&first, &second] {
             assert!(snapshot.cores_percent.len() <= MAX_CORES);
             assert!(snapshot.disks.len() <= MAX_DISKS);
+            assert!(snapshot.interfaces.len() <= MAX_INTERFACES);
+            assert!(
+                snapshot
+                    .interfaces
+                    .iter()
+                    .all(|interface| interface.name.len() <= MAX_INTERFACE_BYTES)
+            );
             assert!(snapshot.processes.len() <= MAX_PROCESSES);
             assert!(
                 snapshot
@@ -391,6 +761,15 @@ mod tests {
                     .iter()
                     .all(|proc| proc.name.len() <= MAX_PROCESS_NAME_BYTES)
             );
+            assert!(snapshot.processes.iter().all(|proc| {
+                proc.command
+                    .as_ref()
+                    .is_none_or(|command| command.len() <= MAX_PROCESS_COMMAND_BYTES)
+                    && proc
+                        .user
+                        .as_ref()
+                        .is_none_or(|user| user.len() <= MAX_USER_BYTES)
+            }));
             assert!(
                 snapshot
                     .disks
@@ -402,6 +781,27 @@ mod tests {
                 (pair[1].cpu_percent, pair[1].memory_bytes, pair[1].pid),
             )));
         }
+    }
+
+    #[test]
+    fn older_snapshot_json_defaults_all_new_nested_telemetry() {
+        let old = serde_json::json!({
+            "host": "old-agent", "uptime_seconds": 10, "cpu_percent": 1.0,
+            "cores_percent": [], "load_average": [0.0, 0.0, 0.0],
+            "memory_used": 1, "memory_total": 2, "swap_used": 0, "swap_total": 0,
+            "rx_bytes_per_second": 0, "tx_bytes_per_second": 0,
+            "disks": [{"mount": "/", "used": 1, "total": 2}],
+            "processes": [{"pid": 1, "name": "init", "cpu_percent": 0.0, "memory_bytes": 1}]
+        });
+        let snapshot: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(snapshot.cpu_frequency_mhz.is_none());
+        assert!(snapshot.cpu_temperature_celsius.is_none());
+        assert!(snapshot.battery.is_none());
+        assert!(snapshot.interfaces.is_empty());
+        assert_eq!(snapshot.disks[0].read_bytes_per_second, 0);
+        assert!(snapshot.disks[0].io_busy_percent.is_none());
+        assert!(snapshot.processes[0].parent_pid.is_none());
+        assert!(snapshot.processes[0].command.is_none());
     }
     #[test]
     fn amdgpu_sysfs_sample_distinguishes_missing_from_zero_and_ignores_other_devices() {
